@@ -31,8 +31,9 @@ _LARGE_VRAM_THRESHOLD_BYTES = 48 << 30
 ROTATION_KERNEL_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 _ROTATION_STAGES = ROTATION_BLOCK.bit_length() - 1
-# Rows of one block a program transforms together.
+# Rows of one block a program transforms together, and the warps that keep the 128-wide butterfly in registers.
 _KERNEL_ROWS = 8
+_KERNEL_WARPS = 2
 _SCALE_BUFFER_NAMES = ("suh", "svh")
 
 
@@ -123,6 +124,7 @@ def _launch_rotate_kernel(
                 HAS_SCALE=has_scale,
                 PER_EXPERT_SCALE=per_expert,
                 SCALE_BEFORE=scale_before,
+                num_warps=_KERNEL_WARPS,
             )
     return out_2d.view(*x.shape[:-1], out_width)
 

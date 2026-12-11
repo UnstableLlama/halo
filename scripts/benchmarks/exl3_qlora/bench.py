@@ -35,7 +35,7 @@ if str(REPO_ROOT) not in sys.path:
 sys.dont_write_bytecode = True
 
 DEFAULT_DATASET = "HuggingFaceH4/ultrachat_200k@train_sft"
-DEFAULT_DATASET_RATIO = 0.005
+DEFAULT_DATASET_RATIO = 0.02
 DEFAULT_SEED = 42
 DEFAULT_STEPS = 15
 DEFAULT_REPEATS = 3
@@ -145,6 +145,8 @@ TRACKS: dict[str, TrackSpec] = {
         recommended_hardware="1x H100 / H200 / RTX 6000 PRO / B200 / B300",
         extra_config={
             "attn_implementation": "sdpa",
+            "chat_template": "jinja-templates/mistral4/mistral4-multiturn.jinja",
+            "force_chat_template": True,
             "assistant_message_template": "[/INST]",
             "pad_token": "<pad>",
             "eos_token": "</s>",
