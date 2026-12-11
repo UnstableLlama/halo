@@ -20,6 +20,7 @@ from transformers.models.auto.modeling_auto import (
 import halo.models.upstream.qwen4_processor  # noqa: F401  registers Qwen4's processor before AutoProcessor resolves
 import halo.models.upstream.seq_cls_heads  # noqa: F401  registers the heads before any Auto* class resolves
 from halo.checkpoint.model_card import HUB_TAGS
+from halo.model_loading import exl3_quantizer  # noqa: F401  registers quant_method "exl3" before any load
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified, reject_adapter_directory
 from halo.model_loading.remote_code import apply_remote_code_compat_shims
 from halo.models.attention.backend_setup import (

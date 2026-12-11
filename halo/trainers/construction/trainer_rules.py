@@ -12,6 +12,7 @@ from halo.distributed.context_parallel.config import CPConfigError
 from halo.distributed.context_parallel.families import ULYSSES_GATED_DELTA_MAP
 from halo.kernels.lowp.spec import LowpSpec
 from halo.model_loading.dtype import has_packed_quantized_params
+from halo.model_loading.exl3_quantizer import has_exl3_layers
 from halo.model_loading.parallel.lowp_compute import lowp_computing_modules, lowp_converted_modules
 from halo.models.attention.gpt_oss_sinks import has_live_attention_sinks
 from halo.models.attention.selection import effective_attn_implementation
@@ -149,6 +150,7 @@ def reject_hybrid_cp_training(model, training_args, config, *, supported: bool, 
         or has_adapter_layers(model)
         or config.expert_lora
         or has_packed_quantized_params(model)
+        or has_exl3_layers(model)
     ):
         raise CPConfigError(
             "Hybrid CP supports full fine-tuning only. Disable PEFT/expert LoRA, or train adapters without CP."
@@ -225,15 +227,14 @@ def reject_sync_ref_model_on_sharded_policy(training_args, *, sharded: bool) -> 
 
 
 def reject_fsdp_knobs_under_qlora(config) -> None:
-    """QLoRA skips FSDP2 (``fully_shard`` cannot wrap bnb's ``Params4bit``), so a multi-node ``use_hsdp`` would run a
-    flat replicated all-reduce."""
+    """A quantized base skips FSDP2 (``fully_shard`` cannot wrap bnb's ``Params4bit``, and an EXL3 base is whole on
+    every rank), so a multi-node ``use_hsdp`` would run a flat replicated all-reduce."""
     set_knobs = [name for name in FSDP_SHAPING_KNOBS if differs_from_default(config, name)]
     if set_knobs:
         raise ValueError(
-            f"{', '.join(set_knobs)} cannot take effect under QLoRA: quantized 4-bit base "
-            f"weights skip FSDP2 entirely (fully_shard cannot wrap bnb Params4bit), so the run "
-            f"would silently use plain replicated gradient sync instead of the sharding the "
-            f"config names. Remove the flag(s), or use plain LoRA / full fine-tuning."
+            f"{', '.join(set_knobs)} cannot take effect over a quantized base (bitsandbytes or EXL3): "
+            f"its weights skip FSDP2 entirely, so the run would silently use plain replicated gradient "
+            f"sync instead of the sharding the config names. Remove the flag(s), or train over a dense base."
         )
 
 

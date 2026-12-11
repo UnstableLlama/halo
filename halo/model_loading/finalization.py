@@ -7,6 +7,7 @@ import torch.nn as nn
 import triton
 from fla import backends as fla_backends
 
+from halo.kernels.exl3.linear import Exl3Linear
 from halo.kernels.fla_launch import apply_fla_launch_options, warm_fla_l2norm
 from halo.kernels.gated_delta_backward import uses_torch_gated_backward
 from halo.log import warn_once
@@ -33,7 +34,11 @@ def _retie_shared_weights(model: nn.Module) -> None:
     overwrite it."""
     if not hasattr(model, "tie_weights"):
         return
-    out_w = getattr(embedding_module(model, "output"), "weight", None)
+    out_mod = embedding_module(model, "output")
+    if isinstance(out_mod, Exl3Linear):
+        # An EXL3 head is untied at load; reading `.weight` here would decode the full vocabulary weight and discard it.
+        return
+    out_w = getattr(out_mod, "weight", None)
     in_w = getattr(embedding_module(model, "input"), "weight", None)
     if (
         out_w is not None

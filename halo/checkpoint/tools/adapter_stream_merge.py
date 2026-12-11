@@ -1,6 +1,7 @@
-"""Fold a saved LoRA adapter (attention and dense, DoRA, native expert) and its run's trained router balancing biases
-into its base one safetensors tensor at a time and write the merged checkpoint through :class:`StreamingShardWriter`,
-holding the adapter, one tensor, the writer's parts and one expert layer's fp32 deltas at a time."""
+"""Fold a saved LoRA adapter (attention and dense, DoRA, native expert, stacked EXL3 expert bank) and its run's trained
+router balancing biases into its base one safetensors tensor at a time and write the merged checkpoint through
+:class:`StreamingShardWriter`, holding the adapter, one tensor, the writer's parts and one expert layer's fp32 deltas
+at a time."""
 
 from __future__ import annotations
 
@@ -57,7 +58,9 @@ from halo.checkpoint.tools.offline_export import (
     resolve_checkpoint_source,
 )
 from halo.checkpoint.writing import StreamingShardWriter
+from halo.kernels.exl3.experts import EXPERT_PROJECTION_NAMES
 from halo.model_loading.checkpoint_keys import build_key_plan
+from halo.model_loading.exl3_quantizer import EXL3_QUANT_METHOD
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError, instantiate_on_meta
 from halo.model_loading.model_preparation import resolve_auto_model_class, resolve_build_config
 from halo.model_loading.tokenizer_setup import load_processing_class
@@ -69,6 +72,7 @@ from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import (
     SEPARATE_GLU_PROJECTIONS,
     SEPARATE_MLP_PROJECTIONS,
+    W_GLU_PROJECTIONS,
     ExpertLayout,
     ExpertLayoutKind,
     to_hub_expert_tensors,
@@ -93,9 +97,13 @@ _LAYER_COPIES_IN_FLIGHT = 3
 _FUSED_GATE_UP_KINDS = frozenset(
     {ExpertLayoutKind.FUSED, ExpertLayoutKind.FUSED_SPLIT_PER_EXPERT, ExpertLayoutKind.INTERLEAVED_GLU}
 )
+_BANK_PROJECTION_NAMES = frozenset(name for names in EXPERT_PROJECTION_NAMES for name in names)
+_W_TO_GLU_ATTR = dict(zip(W_GLU_PROJECTIONS, SEPARATE_GLU_PROJECTIONS, strict=True))
 
 # A key's fold: the merged tensor from the base's.
 Fold = Callable[[torch.Tensor], torch.Tensor]
+# ``{layer or container: {attribute: {"A" | "B": factor}}}``, each factor stacked on the expert axis.
+_ExpertHalves = dict[str, dict[str, dict[str, torch.Tensor]]]
 
 
 class _StoredTensor(NamedTuple):
@@ -119,7 +127,7 @@ class _ExpertLayer:
 
     name: str
     spec: MoEFamilySpec
-    scaling: float
+    scalings: dict[str, float]
     halves: dict[str, dict[str, torch.Tensor]]
     hub_shapes: dict[str, tuple[int, ...]] = field(default_factory=dict)
     pending: set[str] = field(default_factory=set)
@@ -135,7 +143,7 @@ class _ExpertLayer:
             attr: (
                 torch.empty(ab["A"].shape[0], ab["A"].shape[1], ab["B"].shape[2], device="meta")
                 if meta
-                else expert_lora_delta(ab["A"], ab["B"], self.scaling)
+                else expert_lora_delta(ab["A"], ab["B"], self.scalings[attr])
             )
             for attr, ab in self.halves.items()
         }
@@ -287,13 +295,22 @@ def _unmergeable_remedy(holds_expert_lora: bool) -> str:
     return "a dense adapter merges in memory with merge_peft_adapters.py without --streaming"
 
 
-def _classify_adapter_tensors(
-    tensors: dict[str, torch.Tensor],
-) -> tuple[dict[str, _LinearAdapter], dict[str, dict[str, dict[str, torch.Tensor]]], dict[str, torch.Tensor]]:
-    """``(per-module linear adapters, expert halves by layer then attribute, whole-tensor replacements)``; a LoRA tensor
-    of any other kind (embedding LoRA, an unmatched half) raises."""
+@dataclass
+class _AdapterTensors:
+    """A saved adapter's tensors by the fold each takes. ``experts`` holds native expert halves by layer then
+    attribute, ``banks`` a stacked EXL3 bank's by expert container then projection."""
+
+    linear: dict[str, _LinearAdapter] = field(default_factory=dict)
+    experts: _ExpertHalves = field(default_factory=dict)
+    banks: _ExpertHalves = field(default_factory=dict)
+    replacements: dict[str, torch.Tensor] = field(default_factory=dict)
+
+
+def _classify_adapter_tensors(tensors: dict[str, torch.Tensor]) -> _AdapterTensors:
+    """A LoRA tensor of a kind no fold covers (embedding LoRA, an unmatched half) raises."""
     linear: dict[str, _LinearAdapter] = {}
-    experts: dict[str, dict[str, dict[str, torch.Tensor]]] = {}
+    experts: _ExpertHalves = {}
+    banks: _ExpertHalves = {}
     replacements: dict[str, torch.Tensor] = {}
     unsupported = []
     for key, tensor in tensors.items():
@@ -303,7 +320,13 @@ def _classify_adapter_tensors(
             experts.setdefault(match["layer"], {}).setdefault(match["attr"], {})[match["half"]] = tensor
             continue
         name = key.removeprefix(PEFT_BASE_MODEL_PREFIX)
-        if match := _LORA_WEIGHT_KEY.match(name):
+        match = _LORA_WEIGHT_KEY.match(name)
+        container, _, projection = match["module"].rpartition(".") if match else ("", "", "")
+        # A stock linear factor is 2-D; a stacked EXL3 bank factor is 3-D under an expert projection name (keeping
+        # 3-D Conv1d LoRA factors out of the bank bucket).
+        if match and match["param"] == "weight" and tensor.dim() == 3 and projection in _BANK_PROJECTION_NAMES:
+            banks.setdefault(container, {}).setdefault(projection, {})[match["half"]] = tensor
+        elif match:
             adapter = linear.setdefault(match["module"], _LinearAdapter())
             if match["param"] == "bias" and match["half"] == "B":
                 adapter.b_bias = tensor.float()
@@ -319,19 +342,21 @@ def _classify_adapter_tensors(
             replacements[name] = tensor
     incomplete = [module for module, adapter in linear.items() if adapter.a is None or adapter.b is None]
     half_experts = [
-        f"{layer}.experts.{attr}"
-        for layer, attrs in experts.items()
+        f"{layer}{infix}{attr}"
+        for halves, infix in ((experts, ".experts."), (banks, "."))
+        for layer, attrs in halves.items()
         for attr, ab in attrs.items()
         if set(ab) != {"A", "B"}
     ]
     if unsupported or incomplete or half_experts:
         raise ValueError(
             f"The adapter holds LoRA tensors the streaming merge does not fold: {sorted(unsupported)[:4]} "
-            f"(only linear LoRA, its DoRA magnitude and bias, and native expert LoRA are supported), modules missing "
+            f"(only linear LoRA, its DoRA magnitude and bias, native expert LoRA and stacked EXL3 expert bank LoRA are "
+            f"supported), modules missing "
             f"an A or B half {incomplete[:4]}, expert weights missing one {half_experts[:4]}; "
-            f"{_unmergeable_remedy(any(map(is_expert_lora_key, tensors)))}."
+            f"{_unmergeable_remedy(any(map(is_expert_lora_key, tensors)) or bool(banks))}."
         )
-    return linear, experts, replacements
+    return _AdapterTensors(linear, experts, banks, replacements)
 
 
 def resolve_expert_lora_spec(config: dict) -> ExpertLoraSpec:
@@ -352,20 +377,58 @@ def _base_tensors(base_dir: str) -> dict[str, _StoredTensor]:
     return stored
 
 
-def _expert_layers(
-    experts: dict[str, dict[str, dict[str, torch.Tensor]]], config: dict, spec: MoEFamilySpec | None, base_dir: str
-) -> dict[str, _ExpertLayer]:
-    """The expert layers by the hub keys they rewrite, under the base's family layout."""
-    if not experts:
-        return {}
+def _require_moe_family_spec(spec: MoEFamilySpec | None, base_dir: str) -> MoEFamilySpec:
     if spec is None:
         raise ValueError(
             f"The base at {base_dir} is model_type {detect_model_type(base_dir)!r}, which no MoE family spec claims, so "
             f"there is no expert layout to fold its expert adapters through. Supported: "
             f"{', '.join(sorted(moe_model_types()))}."
         )
+    return spec
+
+
+def _expert_layers(
+    experts: _ExpertHalves, config: dict, spec: MoEFamilySpec | None, base_dir: str
+) -> dict[str, _ExpertLayer]:
+    """The expert layers by the hub keys they rewrite, under the base's family layout."""
+    if not experts:
+        return {}
+    spec = _require_moe_family_spec(spec, base_dir)
     scaling = resolve_expert_lora_spec(config).scaling
-    return {name: _ExpertLayer(name, spec, scaling, attrs) for name, attrs in experts.items()}
+    return {name: _ExpertLayer(name, spec, dict.fromkeys(attrs, scaling), attrs) for name, attrs in experts.items()}
+
+
+def _bank_layers(
+    banks: _ExpertHalves, config: dict, spec: MoEFamilySpec | None, base_dir: str
+) -> dict[str, _ExpertLayer]:
+    """The stacked EXL3 bank adapters as expert layers of the base's family layout: each container named where the
+    layout roots its keys, each projection under its runtime attribute, scaled as PEFT built its module. Raises for a
+    container the layout does not root."""
+    if not banks:
+        return {}
+    spec = _require_moe_family_spec(spec, base_dir)
+    layout = spec.expert_layout
+    root = layout.key_prefix.rstrip(".")
+    allowed_roots = {root} | set(spec.experts_container_attrs) if root else set()
+    spellings = {**_W_TO_GLU_ATTR, **dict(zip(layout.per_expert_keys or (), SEPARATE_GLU_PROJECTIONS, strict=False))}
+    layers: dict[str, _ExpertLayer] = {}
+    for container, projections in banks.items():
+        matched_root = next((r for r in allowed_roots if container.endswith(f".{r}")), None)
+        if root and matched_root is None:
+            raise ValueError(
+                f"The adapter holds stacked expert bank factors under {container!r}, and the base's expert layout "
+                f"stores its banks under {sorted(allowed_roots)}: the adapter belongs to another model family."
+            )
+        halves, scalings = {}, {}
+        for projection, ab in projections.items():
+            attr = spellings.get(projection, projection)
+            alpha, use_rslora, _ = _linear_scalars(config, f"{container}.{projection}")
+            rank = ab["A"].shape[2]
+            halves[attr] = ab
+            scalings[attr] = alpha / math.sqrt(rank) if use_rslora else alpha / rank
+        layer_name = container.removesuffix(f".{matched_root}") if matched_root else container
+        layers[layer_name] = _ExpertLayer(layer_name, spec, scalings, halves)
+    return layers
 
 
 def _release_slot_dtypes(layers: dict[str, _ExpertLayer], base: dict[str, _StoredTensor]) -> dict[str, str]:
@@ -532,20 +595,24 @@ def _plan_merge(adapter_dir: str, config: dict, base_dir: str, trust_remote_code
             f"{adapter_dir} holds none of the adapter weight files {', '.join(ADAPTER_WEIGHT_NAMES)}: point at a "
             f"saved adapter directory."
         )
-    linear, experts, replacements = _classify_adapter_tensors(read_adapter_file(path))
+    adapter = _classify_adapter_tensors(read_adapter_file(path))
+    replacements = adapter.replacements
     by_live_name: dict[str, Fold] = {}
-    for module, adapter in linear.items():
-        by_live_name.update(_linear_folds(config, module, adapter))
+    for module, factors in adapter.linear.items():
+        by_live_name.update(_linear_folds(config, module, factors))
     by_live_name.update({name: _replacement(saved) for name, saved in replacements.items()})
     model_type = detect_model_type(base_dir)
     spec = find_moe_family_spec(model_type)
-    layers = _expert_layers(experts, config, spec, base_dir)
+    layers = {
+        **_expert_layers(adapter.experts, config, spec, base_dir),
+        **_bank_layers(adapter.banks, config, spec, base_dir),
+    }
     by_key = {key: layer for layer in layers.values() for key in layer.hub_shapes}
     sidecar = _read_balancing_sidecar(adapter_dir)
 
     base = _base_tensors(base_dir)
     base_shapes = {key: stored.shape for key, stored in base.items()}
-    remedy = _unmergeable_remedy(bool(experts))
+    remedy = _unmergeable_remedy(bool(adapter.experts or adapter.banks))
     stored, tied = (
         _live_names(base_dir, base_shapes, by_live_name, trust_remote_code, remedy)
         if by_live_name or sidecar
@@ -634,10 +701,20 @@ def _reject_packed_tensors(base_dir: str, adapter_dir: str, rewritten: dict[str,
     )
 
 
+def _reject_exl3_base(base_dir: str, base_path: str) -> None:
+    quantization = (read_checkpoint_config(base_dir, missing_ok=True) or {}).get("quantization_config") or {}
+    if quantization.get("quant_method") == EXL3_QUANT_METHOD:
+        raise ValueError(
+            f"The base {base_path} is an EXL3 conversion, whose trellises hold no delta. Pass base_model "
+            f"(--base_model), the dense checkpoint the conversion was made from, and the adapter folds into that."
+        )
+
+
 def merge_adapter_streaming(
     adapter_dir: str,
     output_dir: str,
     *,
+    base_model: str | None = None,
     base_revision: str | None = None,
     max_shard_size: str = DEFAULT_MAX_SHARD_SIZE,
     trust_remote_code: bool = False,
@@ -645,20 +722,23 @@ def merge_adapter_streaming(
 ) -> None:
     """Fold ``adapter_dir`` into its base and write ``output_dir``: tensors keep the base's stored dtype and key
     spelling, the base's config and tokenizer files are copied (the adapter's tokenizer replaces them), and the
-    adapter config lands in ``original_adapter_config/``. A Hub base is read at the commit the adapter records, or at
-    ``base_revision``. A rewrite of a tensor the base stores packed is refused, and every key the adapter rewrites is
-    resolved against the base before the first write, so a refusal leaves no output. A run that trained with
-    neutralized GptOss sinks gets them back: the base stores them live, and the merge writes each at its dtype
-    minimum."""
+    adapter config lands in ``original_adapter_config/``. ``base_model`` replaces the base the adapter records, as an
+    adapter trained over an EXL3 conversion needs: it folds into the dense checkpoint the conversion was made from,
+    and an EXL3 base raises. A Hub base is read at the commit the adapter records, or at ``base_revision``. A rewrite
+    of a tensor the base stores packed is refused, and every key the adapter rewrites is resolved against the base
+    before the first write, so a refusal leaves no output. A run that trained with neutralized GptOss sinks gets them
+    back: the base stores them live, and the merge writes each at its dtype minimum."""
     reject_partial_checkpoint(adapter_dir)
     reject_in_place_conversion(adapter_dir, output_dir)
     config = read_adapter_config(adapter_dir)
-    base_path = config.get("base_model_name_or_path")
+    base_path = base_model or config.get("base_model_name_or_path")
     if not base_path:
         raise ValueError(f"{os.path.join(adapter_dir, ADAPTER_CONFIG_FILE)} names no base_model_name_or_path.")
+    recorded_revision = None if base_model else config.get("revision")
     base_dir = resolve_checkpoint_source(
-        base_path, resolve_adapter_base_revision(base_path, config.get("revision"), base_revision)
+        base_path, resolve_adapter_base_revision(base_path, recorded_revision, base_revision)
     )
+    _reject_exl3_base(base_dir, base_path)
     reject_partial_checkpoint(base_dir)
     reject_in_place_conversion(base_dir, output_dir)
     plan = _plan_merge(adapter_dir, config, base_dir, trust_remote_code)

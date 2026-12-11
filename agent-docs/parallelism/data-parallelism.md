@@ -8,7 +8,7 @@ instead.
 The wrap decision keys on the **wrap width** each mode passes. It is the rank block for plain DP, CP
 and EP, the EP group under deferred DP, and the mesh's DP dimension (`data_parallel_size`) only under TP.
 A CP run at `data_parallel_size == 1` is still wrapped over the whole rank block; a single GPU and
-pure TP skip the wrap. QLoRA skips FSDP2, starts every floating-point parameter from rank 0's
+pure TP skip the wrap. QLoRA (bitsandbytes and [EXL3](../optimization/exl3.md)) skips FSDP2, starts every floating-point parameter from rank 0's
 copy, and averages its trainable gradients in one bucketed all-reduce sweep per optimizer step
 (`HALO_GRAD_BUCKET_MB`, [Configuration](../reference/configuration-reference.md#environment-variables)).
 

@@ -76,6 +76,14 @@ Examples:
     )
     add_max_shard_size_arg(parser)
     add_trust_remote_code_arg(parser, default=None)
+    parser.add_argument(
+        "--base_model",
+        type=str,
+        default=None,
+        help="Checkpoint to fold the adapter into, in place of the base adapter_config.json records. For an adapter "
+        "trained over an EXL3 conversion, which merges onto the dense checkpoint the conversion was made from. "
+        "Implies --streaming.",
+    )
     add_base_revision_arg(parser)
     parser.add_argument(
         "--fp32_norms",
@@ -110,6 +118,7 @@ Examples:
         trust_remote_code=args.trust_remote_code,
         fp32_norms=args.fp32_norms,
         streaming=args.streaming,
+        base_model=args.base_model,
         base_revision=args.base_revision,
         verbose=not args.quiet,
     )

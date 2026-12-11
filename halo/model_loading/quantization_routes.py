@@ -23,6 +23,7 @@ from halo.checkpoint.reading import (
     read_checkpoint_config,
     resolve_checkpoint_weights,
 )
+from halo.model_loading.exl3_quantizer import EXL3_QUANT_METHOD
 from halo.model_loading.lazy_safetensors.conversion import dequantizes_loop_experts
 from halo.models.families.qwen4_exp.releases import FLASH_NEXT_QUANTIZED_REFUSAL, find_flash_next_classes
 from halo.models.introspection.config_access import config_model_types
@@ -227,7 +228,7 @@ def reject_undecodable_quantization(
     name = model_name_or_path or _config_label(config)
     if config is not None and find_flash_next_classes(config) is not None:
         raise ValueError(f"{name}: {claim.evidence}. {FLASH_NEXT_QUANTIZED_REFUSAL}")
-    if method == _BITSANDBYTES_QUANT_METHOD:
+    if method in (_BITSANDBYTES_QUANT_METHOD, EXL3_QUANT_METHOD):
         return
     if method == _FP8_QUANT_METHOD:
         if not _loads_dequantized(claim, quantization_config):

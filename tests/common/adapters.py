@@ -138,7 +138,7 @@ def parallelism_config_for(mode: str, size: int):
 
 
 def _build_model_config(
-    mode: str, model_name: str, revision: str | None = None, targets: list[str] | None = None
+    mode: str, model_name: str, revision: str | None = None, targets: list[str] | str | None = None
 ) -> ModelArguments:
     targets = targets or _mode_targets(mode, model_name, revision)
     return ModelArguments(
@@ -166,7 +166,7 @@ def peft_model_config(
     *,
     model_name: str | None = None,
     revision: str | None = None,
-    lora_target_modules: list[str] | None = None,
+    lora_target_modules: list[str] | str | None = None,
 ) -> ModelArguments:
     """The ``ModelConfig`` a mode trains with, its expert targets peeled into ``parallelism_config``. The peel runs
     before any load, as ``init_training_script`` does, leaving only attention targets on the config."""
@@ -185,12 +185,13 @@ def load_peft_model_from_config(
     reset_sinks: bool = True,
     text_only_model: bool = False,
     tokenizer_subfolder: str | None = None,
+    dtype: torch.dtype = torch.bfloat16,
 ):
     """:func:`load_peft_model` for a config the caller holds. Returns (model, tokenizer, peft_config)."""
     model, tokenizer = load_distributed_model(
         model_name_or_path=model_config.model_name_or_path,
         parallelism_config=parallelism_config,
-        dtype=torch.bfloat16,
+        dtype=dtype,
         trust_remote_code=env_flag("HALO_TEST_ENV_GRPO_TRUST_REMOTE_CODE", True),
         revision=model_config.model_revision,
         attn_implementation=attn_implementation,
@@ -216,9 +217,10 @@ def load_peft_model(
     attn_implementation: str | None = None,
     use_liger_kernel: bool = True,
     reset_sinks: bool = True,
-    lora_target_modules: list[str] | None = None,
+    lora_target_modules: list[str] | str | None = None,
     text_only_model: bool = False,
     tokenizer_subfolder: str | None = None,
+    dtype: torch.dtype = torch.bfloat16,
 ):
     """Load a model and adapters through the production path. Returns (model, tokenizer, peft_config). ``peft_config``
     is the attention config, or None for expert-LoRA-only. ``reset_sinks`` is forwarded: on-policy RL keeps GptOss's
@@ -234,6 +236,7 @@ def load_peft_model(
         reset_sinks=reset_sinks,
         text_only_model=text_only_model,
         tokenizer_subfolder=tokenizer_subfolder,
+        dtype=dtype,
     )
 
 

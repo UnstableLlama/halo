@@ -22,6 +22,8 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import model_has_exp
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import is_kbit_quantized
+from halo.model_loading.exl3_expert_lora import register_exl3_expert_lora
+from halo.model_loading.exl3_quantizer import has_exl3_layers, is_exl3_config
 from halo.model_loading.parallel.freeze_patterns import freeze_parameters_by_patterns, unfreeze_modules_by_patterns
 from halo.model_loading.parallel.model_source import fetch_checkpoint_config
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, stamped_sinks_policy
@@ -58,8 +60,9 @@ def split_expert_lora_targets(model_config: ModelArguments) -> ExpertLoraSpec | 
         return None
 
     # Dense gate/up/down_proj are plain nn.Linear stock PEFT wraps; peeling them drops the MLP adapters.
+    # EXL3 MoEs expose stacked Exl3LinearBank modules under the same projection names, which PEFT wraps directly.
     config = fetch_checkpoint_config(model_config, tag="expert_lora_probe")
-    if not has_routed_experts(config):
+    if not has_routed_experts(config) or is_exl3_config(config):
         return None
 
     projections: set[str] = set()
@@ -299,6 +302,7 @@ def build_peft_config(model: torch.nn.Module, model_config: ModelArguments) -> o
     ]:
         model_config.lora_target_modules = INCLUDE_LINEAR_LAYERS_SHORTHAND
     peft_config = get_peft_config(model_config)
+    register_exl3_expert_lora(model, peft_config)
     if peft_config is not None and getattr(peft_config, "target_modules", None):
         reject_lora_targets_hidden_by_cp(model, peft_config)
         matched = lora_target_paths(model, peft_config)
@@ -337,6 +341,13 @@ def configure_adapter_training(
     attention_peft = wraps_in_peft_model(model_config)
 
     if not attention_peft and not expert_lora_active:
+        if has_exl3_layers(model):
+            raise ValueError(
+                "The base is an EXL3 conversion and no adapter would be created: its quantized linears hold no "
+                "trainable parameter, so a full fine-tune would train only the embeddings and norms. Set "
+                "use_peft: true and name the projections to adapt in lora_target_modules, or point "
+                "model_name_or_path at the dense checkpoint for a full fine-tune."
+            )
         if model_config.use_peft:
             raise ValueError(
                 "use_peft: true but no adapter would be created — the base model stays fully trainable "
@@ -486,7 +497,9 @@ def build_peft_model(model, peft_config, args, *, merge_existing: bool = True):
         _reject_merging_adapted_tied_embeddings(model)
         model = model.merge_and_unload()
 
-    if is_kbit_quantized(model):
+    # Not for an EXL3 base: the k-bit prep upcasts every half-precision parameter (embeddings, norms) to fp32 and
+    # nothing casts them back; `get_peft_model` freezes the base on its own.
+    if is_kbit_quantized(model) and not has_exl3_layers(model):
         prepare_kwargs = {"use_gradient_checkpointing": args.gradient_checkpointing}
         gc_kwargs = getattr(args, "gradient_checkpointing_kwargs", None)
         if gc_kwargs is not None:

@@ -3242,6 +3242,12 @@ MANIFEST: dict[str, TestSpec] = {
     "trainers/sft/test_zaya_load_forward_backward.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "zaya"), timeout=1500
     ),
+    "kernels/test_exl3_trellis_decode.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
+    "kernels/test_exl3_block_rotation.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
+    "kernels/test_exl3_expert_bank.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=300),
+    "trainers/lora/test_exl3_bank_lora_grad_sync.py": TestSpec(
+        nproc=2, markers=("gpu", "core", "2gpu", "moe", "gemma4"), timeout=600
+    ),
 }
 
 # Registered in `tests/conftest.py::pytest_configure`; `tests/cpu/conventions/test_gpu_harness_conventions.py` holds

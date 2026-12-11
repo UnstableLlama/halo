@@ -22,6 +22,7 @@ from halo.distributed.lora_fold import lora_folded_data
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, iter_hand_sliced_full
 from halo.env import env_flag, weight_sync_gather_ahead
 from halo.model_loading.dtype import has_packed_quantized_params
+from halo.model_loading.exl3_quantizer import has_exl3_layers
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, neutralized_gpt_oss_sinks, stamped_sinks_policy
 from halo.models.fp8_rollout import Fp8RolloutPlan, RolloutWeightPrecision, fp8_rollout_refusal
 from halo.models.introspection.config_access import config_model_types, get_config_field, text_config
@@ -110,12 +111,11 @@ def _reject_adapted_tied_embeddings(model: torch.nn.Module) -> None:
 
 def _reject_model_state(model: torch.nn.Module, ep_layers: dict[str, EPMoELayerBase]) -> None:
     _reject_adapted_tied_embeddings(model)
-    if has_packed_quantized_params(model):
+    if has_packed_quantized_params(model) or has_exl3_layers(model):
         raise ValueError(
-            "QLoRA (quantized base weights) is not supported with rollout-engine weight sync: the sync forwards "
-            "raw parameter storage under base-weight names, and bnb-packed non-floating-point tensors "
-            "corrupt the served policy. Use plain LoRA (use_peft without load_in_4bit/load_in_8bit) "
-            "or full fine-tuning."
+            "QLoRA (quantized base weights: bitsandbytes or EXL3) is not supported with rollout-engine weight sync: "
+            "the sync forwards raw parameter storage under base-weight names, which quantized layers do not store. "
+            "Use plain LoRA over a dense base or full fine-tuning."
         )
     _reject_unpushed_folds(
         model, lora_fold_targets(model), {id(param) for _name, param in _dense_params(model, ep_layers)}

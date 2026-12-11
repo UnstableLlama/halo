@@ -169,6 +169,7 @@ changes.
 
 | `halo/` area | Owning doc page(s) |
 |---|---|
+| `halo/kernels/exl3/`, `halo/model_loading/exl3_quantizer.py`, `halo/model_loading/exl3_expert_lora.py` | `agent-docs/optimization/exl3.md` |
 | `halo/model_loading/liger/` | `agent-docs/optimization/liger-kernels.md` |
 | `halo/optimizers/` | `agent-docs/optimization/{bf16-optimizer,muon-optimizer,flash-adamw}.md` |
 | `halo/optimizers/step_skip.py` | `agent-docs/reference/trainer-architecture.md`, `agent-docs/optimization/bf16-optimizer.md`, `agent-docs/optimization/muon-optimizer.md` |

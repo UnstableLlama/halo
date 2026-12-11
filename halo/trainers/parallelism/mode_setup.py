@@ -15,6 +15,7 @@ from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_for_dp, apply_fs
 from halo.distributed.mesh import tp_local_rank
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import has_packed_quantized_params, resolve_training_dtype
+from halo.model_loading.exl3_quantizer import has_exl3_layers
 from halo.models.introspection.unwrapping import find_peft_model
 from halo.models.mtp.head import frozen_trunk_params
 from halo.runtime.collectives import nccl_safe_broadcast
@@ -134,10 +135,16 @@ class ModeSetupMixin:
             self._apply_ep_fsdp2()
             mode = "EP"
         elif self._accelerate_manages_wrap:
+            if has_exl3_layers(self.model):
+                raise ValueError(
+                    "An EXL3 quantized base is not supported under 'accelerate launch': Accelerate DDP broadcasts "
+                    "every EXL3 trellis buffer on every forward, and Accelerate FSDP wraps the base instead of "
+                    "skipping FSDP2. Launch multi-GPU EXL3 runs with 'torchrun'."
+                )
             reject_ep_layers_under_accelerate(self._ep_layers())
             self._log_accelerate_managed_wrap()
         elif config.stage_world_size > 1:
-            if has_packed_quantized_params(self.model):
+            if has_packed_quantized_params(self.model) or has_exl3_layers(self.model):
                 self._install_qlora_grad_sync("data parallel")
             else:
                 self._apply_dp_fsdp2(
@@ -233,7 +240,7 @@ class ModeSetupMixin:
         config = self.parallelism_config
         if config.stage_world_size <= 1:
             return
-        if has_packed_quantized_params(self.model):
+        if has_packed_quantized_params(self.model) or has_exl3_layers(self.model):
             self._install_qlora_grad_sync("context parallel")
             return
         self._apply_dp_fsdp2(
@@ -252,7 +259,7 @@ class ModeSetupMixin:
         broadcast = self._start_qlora_replicas_identical()
         if is_global_main_process():
             logger.info(
-                f"✓ QLoRA gradient sync for {mode} (FSDP2 skipped: quantized 4-bit base weights), "
+                f"✓ QLoRA gradient sync for {mode} (FSDP2 skipped: quantized base weights), "
                 f"{broadcast} floating-point parameters starting from rank 0's copy"
             )
 

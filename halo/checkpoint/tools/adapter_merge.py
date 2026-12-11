@@ -34,7 +34,7 @@ from halo.checkpoint.format import (
     MERGED_ADAPTER_CONFIG_DIR,
     PROCESSOR_FILES,
 )
-from halo.checkpoint.reading import reject_partial_checkpoint
+from halo.checkpoint.reading import read_checkpoint_config, reject_partial_checkpoint
 from halo.checkpoint.sidecars import apply_training_sidecars, copy_training_sidecars
 from halo.checkpoint.tools.adapter_stream_merge import merge_adapter_streaming
 from halo.checkpoint.tools.offline_export import (
@@ -43,9 +43,11 @@ from halo.checkpoint.tools.offline_export import (
     preflight_model_load_resources,
     reject_in_place_conversion,
     resolve_adapter_base_revision,
+    resolve_checkpoint_source,
     save_full_checkpoint,
 )
 from halo.log import KEY_PREVIEW_COUNT
+from halo.model_loading.exl3_quantizer import EXL3_QUANT_METHOD, has_exl3_layers
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.model_loading.tokenizer_setup import (
     grow_vocabulary,
@@ -365,6 +367,15 @@ def merge_adapter_into_base(
     peft_config = adapter_input_gates(adapter_dir, output_dir)
     base_model_path = peft_config.base_model_name_or_path
     revision = resolve_adapter_base_revision(base_model_path, peft_config.revision, base_revision)
+    base_dir = resolve_checkpoint_source(base_model_path, revision) if base_model_path else None
+    if base_dir is not None:
+        quantization = (read_checkpoint_config(base_dir, missing_ok=True) or {}).get("quantization_config") or {}
+        if quantization.get("quant_method") == EXL3_QUANT_METHOD:
+            raise ValueError(
+                f"The adapter's base {base_model_path} is an EXL3 conversion, whose trellises hold no delta. Pass "
+                f"base_model (--base_model), the dense checkpoint the conversion was made from, and the adapter folds "
+                f"into that."
+            )
 
     preflight_model_load_resources(base_model_path, output_dir, tool=tool, device_map=device_map)
 
@@ -376,6 +387,12 @@ def merge_adapter_into_base(
         excuse_task_head=bool(getattr(peft_config, "modules_to_save", None)),
         log=log,
     )
+    if has_exl3_layers(base.model):
+        raise ValueError(
+            f"The adapter's base {base_model_path} is an EXL3 conversion, whose trellises hold no delta. Pass "
+            f"base_model (--base_model), the dense checkpoint the conversion was made from, and the adapter folds "
+            f"into that."
+        )
     adapter_processor = load_processing_class(adapter_dir, trust_remote_code=trust_remote_code)
     base_processor = load_processing_class(base_model_path, trust_remote_code=trust_remote_code, revision=revision)
     # A text-only merge writes what a text_only_model run exports: no multimodal processor files.
@@ -473,23 +490,27 @@ def merge_peft_adapter(
     trust_remote_code: bool | None = None,
     fp32_norms: bool = False,
     streaming: bool = False,
+    base_model: str | None = None,
     base_revision: str | None = None,
     verbose: bool = True,
 ):
     """Merge a PEFT adapter into its base model and save the result; ``fp32_norms`` writes norm leaves in fp32, and an
     unset ``trust_remote_code`` follows the base (:func:`adapter_base_trust`). A Hub base is read at the commit the
-    adapter records, which ``base_revision`` overrides (:func:`resolve_adapter_base_revision`). ``streaming``, and any
-    adapter holding native expert LoRA, folds shard by shard with no model loaded (:func:`merge_adapter_streaming`),
-    which keeps the base's stored dtypes and so ignores ``dtype`` and refuses ``device_map``, ``fp32_norms`` and a
-    classification head."""
+    adapter records, which ``base_revision`` overrides (:func:`resolve_adapter_base_revision`). ``streaming``, a
+    ``base_model`` in place of the recorded base, and any adapter holding native expert LoRA fold shard by shard with
+    no model loaded (:func:`merge_adapter_streaming`), which keeps the base's stored dtypes and so ignores ``dtype``
+    and refuses ``device_map``, ``fp32_norms`` and a classification head."""
+    if base_model is not None and trust_remote_code is None:
+        trust_remote_code = os.path.isdir(base_model)
     trust_remote_code = adapter_base_trust(adapter_dir, trust_remote_code)
-    if streaming or find_expert_lora_adapter_shape(adapter_dir) is not None:
+    if streaming or base_model is not None or find_expert_lora_adapter_shape(adapter_dir) is not None:
         reject_in_memory_options(task=task, device_map=device_map, fp32_norms=fp32_norms)
         if verbose:
             logger.info("Streaming merge: tensors keep the base's stored dtype, so --dtype is not applied")
         merge_adapter_streaming(
             adapter_dir,
             output_dir,
+            base_model=base_model,
             base_revision=base_revision,
             max_shard_size=max_shard_size,
             trust_remote_code=trust_remote_code,

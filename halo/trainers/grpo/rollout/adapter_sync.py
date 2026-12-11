@@ -33,6 +33,7 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.dtype import has_packed_quantized_params
+from halo.model_loading.exl3_quantizer import has_exl3_layers
 from halo.model_loading.tokenizer_setup import vocabulary_grown
 from halo.models.introspection.config_access import config_model_types
 from halo.models.introspection.unwrapping import (
@@ -298,7 +299,7 @@ def _unadaptable_reasons(model: torch.nn.Module, parallelism_config: Parallelism
         return ["the model carries no PEFT adapter (use_peft: true with a LoRA config)"]
     config = peft_model.peft_config["default"]
     adapted = _adapted_modules(model)
-    if has_packed_quantized_params(model):
+    if has_packed_quantized_params(model) or has_exl3_layers(model):
         reasons.append("QLoRA: the engine serves the unquantized base the trainer's quantized one is not")
     for mode, active in (
         (

@@ -30,6 +30,7 @@ from halo.model_loading.parallel.load_rules import (
     reject_ep_without_family,
     reject_random_init_tables,
     reject_remote_composite,
+    reject_unsupported_exl3_load,
     reject_unsupported_load,
     reject_unsupported_model,
     reject_unsupported_run,
@@ -293,6 +294,13 @@ def _resolve_run_config(
         pc,
         model_config,
         dtype,
+        quantization_config=quantization_config,
+        init_from_scratch=init_from_scratch,
+        wraps_experts=wraps_experts,
+    )
+    reject_unsupported_exl3_load(
+        pc,
+        model_config,
         quantization_config=quantization_config,
         init_from_scratch=init_from_scratch,
         wraps_experts=wraps_experts,

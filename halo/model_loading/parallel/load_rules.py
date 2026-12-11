@@ -20,6 +20,7 @@ from halo.distributed.tensor_parallel.parallelize_attention import (
 )
 from halo.env import is_accelerate_launch
 from halo.kernels.lowp.spec import LowpSpec
+from halo.model_loading.exl3_quantizer import is_exl3_config
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError, instantiate_on_meta
 from halo.model_loading.parallel.frozen_experts import reject_frozen_expert_lora, reject_frozen_experts_family
 from halo.model_loading.parallel.model_source import ModelSource
@@ -269,6 +270,45 @@ def _reject_lowp_experts_without_ep_layers(lowp: LowpSpec, model_config, *, wrap
         f"lowp_apply_moe_experts runs lowp_precision={lowp.precision!r} inside the EP layers that wrap a MoE's routed "
         f"experts, and {cause}: the experts would train in bf16. {remedy}."
     )
+
+
+def reject_unsupported_exl3_load(
+    pc: ParallelismConfig, model_config, *, quantization_config, init_from_scratch: bool, wraps_experts: bool
+) -> None:
+    """Refuse an EXL3 conversion outside the one load that keeps its layers quantized: the whole-model
+    ``from_pretrained`` of plain data parallelism under ``torchrun`` or single-process Python. A dense checkpoint
+    passes untouched."""
+    if not is_exl3_config(model_config):
+        return
+    if pc.has_ep_group or pc.is_tp_mode or pc.is_pp_mode or pc.is_cp_mode or pc.is_expert_tp_mode or wraps_experts:
+        raise ValueError(
+            "An EXL3 quantized base (quant_method 'exl3' in the checkpoint's config.json) is not supported with "
+            "EP / TP / ETP / CP / PP or the grouped-GEMM MoE loaders: they materialize plain dense weights off "
+            "the shards, and an EXL3 checkpoint stores trellis tensors in their place. Train LoRA over it under "
+            "plain data parallelism (use_grouped_gemm: false, no expert/tensor/context/pipeline parallel size), or "
+            "point model_name_or_path at the dense checkpoint the conversion was made from."
+        )
+    if is_accelerate_launch():
+        raise ValueError(
+            "An EXL3 quantized base is not supported under 'accelerate launch': Accelerate DDP broadcasts every "
+            "EXL3 trellis buffer on every forward, and Accelerate FSDP wraps the base instead of skipping FSDP2. "
+            "Launch multi-GPU EXL3 runs with 'torchrun', or single-GPU runs with 'python'."
+        )
+    if quantization_config is not None:
+        raise ValueError(
+            "The checkpoint is an EXL3 conversion and the run also asks for bitsandbytes quantization "
+            "(load_in_4bit / load_in_8bit): the base is already quantized. Drop load_in_4bit / load_in_8bit."
+        )
+    if init_from_scratch:
+        raise ValueError(
+            "init_from_scratch is incompatible with an EXL3 quantized base: its frozen weights are the "
+            "checkpoint's trellises. Drop init_from_scratch, or build from a dense config."
+        )
+    if pc.lowp.enabled:
+        raise ValueError(
+            "Low-precision compute is not supported over an EXL3 quantized base: its linears decode their own "
+            "weight inside each matmul. Drop the low-precision compute options."
+        )
 
 
 def reject_unsupported_load(

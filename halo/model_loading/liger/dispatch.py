@@ -13,6 +13,7 @@ from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 from transformers import AutoConfig
 
 from halo.kernels.jit_cache import pin_liger_impls
+from halo.model_loading.exl3_quantizer import is_exl3_config
 from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
@@ -228,7 +229,14 @@ def sanitize_liger_config(
     if is_global_main_process():
         for key, reason in routed_expert_overrides.items():
             logger.info(f"Liger {key} off: {reason}")
-    return _force_off(config, liger_prefix_lm_overrides(model_config), yields_to_request=())
+    config = _force_off(config, liger_prefix_lm_overrides(model_config), yields_to_request=())
+    if is_exl3_config(model_config):
+        config = _force_off(
+            config,
+            {"fused_linear_cross_entropy": "an EXL3 lm_head decodes its full weight on every .weight read"},
+            yields_to_request=(),
+        )
+    return config
 
 
 def trl_reapplication_config(model_config, applied: dict) -> dict:
