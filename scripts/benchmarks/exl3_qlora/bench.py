@@ -1,14 +1,14 @@
 """Dual-commit benchmark driver for EXL3 QLoRA across Halo Competition optimization tracks.
 
-Measures ``base_commit`` (dense BF16 LoRA) against ``HEAD`` (EXL3 QLoRA) with identical seed, data slice, LoRA rank,
-alpha and target projections through ``scripts/benchmarks/reference/recording.py`` + ``scripts/training/sft.py``.
-Imports nothing from ``halo`` so it runs cleanly before and across tree exports.
+Measures ``base_commit`` (BnB 4-bit NF4 QLoRA or dense BF16 LoRA) against ``HEAD`` (EXL3 QLoRA) with identical seed,
+data slice, LoRA rank, alpha and target projections through ``scripts/benchmarks/reference/recording.py`` +
+``scripts/training/sft.py``. Imports nothing from ``halo`` so it runs cleanly before and across tree exports.
 
 Usage:
     python scripts/benchmarks/exl3_qlora/bench.py list
-    python scripts/benchmarks/exl3_qlora/bench.py dry-run opt-gemma
-    python scripts/benchmarks/exl3_qlora/bench.py print-command opt-gemma --seq 2048 --batch 1 --steps 15
-    python scripts/benchmarks/exl3_qlora/bench.py run opt-gemma --base <base_commit> --repeats 3
+    python scripts/benchmarks/exl3_qlora/bench.py dry-run all --base f46dfdbb
+    python scripts/benchmarks/exl3_qlora/bench.py print-command opt-meta --baseline bnb --seq 2048 --batch 1 --steps 15
+    python scripts/benchmarks/exl3_qlora/bench.py run opt-mistral --baseline bnb --base f46dfdbb --repeats 3 --out /tmp/b
 """
 
 from __future__ import annotations
@@ -227,10 +227,23 @@ TRACKS: dict[str, TrackSpec] = {
 }
 
 
+BASELINE_CHOICES = ("auto", "bnb", "bf16")
+
+
+def resolve_baseline_mode(spec: TrackSpec, baseline: str) -> str:
+    """Resolve ``auto`` to ``bnb`` on dense models (direct 4-bit QLoRA comparison) and ``bf16`` on MoEs."""
+    if baseline == "auto":
+        return "bf16" if spec.is_moe else "bnb"
+    if baseline not in ("bnb", "bf16"):
+        raise ValueError(f"Unsupported baseline {baseline!r}; expected one of {BASELINE_CHOICES}.")
+    return baseline
+
+
 def build_run_config(
     spec: TrackSpec,
     *,
     use_exl3: bool,
+    baseline: str = "bf16",
     seq: int,
     batch: int,
     steps: int,
@@ -241,6 +254,8 @@ def build_run_config(
     dataset_ratio: float = DEFAULT_DATASET_RATIO,
 ) -> dict[str, Any]:
     """Halo 1.3.1 SFT YAML config dict valid on BOTH ``base_commit`` and ``HEAD`` (zero EXL3-only keys)."""
+    resolved_baseline = resolve_baseline_mode(spec, baseline)
+    use_bnb = not use_exl3 and resolved_baseline == "bnb"
     cfg: dict[str, Any] = {
         "model_name_or_path": spec.exl3_model if use_exl3 else spec.base_model,
         **(
@@ -249,7 +264,8 @@ def build_run_config(
             else ({"model_revision": spec.base_revision} if spec.base_revision else {})
         ),
         **spec.extra_config,
-        "use_grouped_gemm": spec.is_moe and not use_exl3,
+        **({"load_in_4bit": True, "use_bnb_nested_quant": True, "bnb_4bit_quant_type": "nf4"} if use_bnb else {}),
+        "use_grouped_gemm": spec.is_moe and not use_exl3 and not use_bnb,
         "use_peft": True,
         "lora_r": spec.lora_r,
         "lora_alpha": spec.lora_alpha,
@@ -294,17 +310,20 @@ def build_run_config(
 def build_dual_commit_command(
     spec: TrackSpec,
     *,
+    baseline: str = "auto",
     seq: int,
     batch: int,
     steps: int,
     attn_implementation: str | None = None,
     seed: int = DEFAULT_SEED,
 ) -> str:
-    """One self-contained shell command that runs identically on ``base_commit`` (dense BF16 LoRA) and ``HEAD``
-    (EXL3 QLoRA) using ONLY scripts and config keys present on ``base_commit``."""
+    """One self-contained shell command that runs identically on ``base_commit`` (BnB 4-bit or dense BF16 LoRA) and
+    ``HEAD`` (EXL3 QLoRA) using ONLY scripts and config keys present on ``base_commit``."""
+    base_mode = resolve_baseline_mode(spec, baseline)
     base_cfg = build_run_config(
         spec,
         use_exl3=False,
+        baseline=base_mode,
         seq=seq,
         batch=batch,
         steps=steps,
@@ -315,6 +334,7 @@ def build_dual_commit_command(
     exl3_cfg = build_run_config(
         spec,
         use_exl3=True,
+        baseline=base_mode,
         seq=seq,
         batch=batch,
         steps=steps,
@@ -322,7 +342,7 @@ def build_dual_commit_command(
         attn_implementation=attn_implementation,
         seed=seed,
     )
-    payload = json.dumps({"base": base_cfg, "exl3": exl3_cfg}, separators=(",", ":"))
+    payload = json.dumps({"base": base_cfg, "exl3": exl3_cfg, "base_mode": base_mode}, separators=(",", ":"))
     inline = (
         "import importlib.util,json,os,subprocess,sys,tempfile,yaml; "
         f"p=json.loads({payload!r}); "
@@ -334,7 +354,7 @@ def build_dual_commit_command(
         "env={**os.environ,'REF_OUT':rp,'PYTORCH_CUDA_ALLOC_CONF':'expandable_segments:True'}; "
         "rc=subprocess.call([sys.executable,'scripts/benchmarks/reference/recording.py','scripts/training/sft.py',cp],env=env); "
         "r=json.load(open(rp)) if rc==0 and os.path.isfile(rp) else {}; "
-        "print('EXL3_BENCH_RESULT',json.dumps({'mode':'exl3' if exl3 else 'bf16','rc':rc,"
+        "print('EXL3_BENCH_RESULT',json.dumps({'mode':'exl3' if exl3 else p['base_mode'],'rc':rc,"
         "'peak_mem_allocated_gib':r.get('peak_mem_allocated_gib'),"
         "'peak_mem_reserved_gib':r.get('peak_mem_reserved_gib'),"
         "'tokens_per_second_per_gpu':r.get('tokens_per_second_per_gpu'),"
@@ -418,6 +438,7 @@ def cmd_print_command(args: argparse.Namespace) -> int:
     print(
         build_dual_commit_command(
             spec,
+            baseline=args.baseline,
             seq=args.seq,
             batch=args.batch,
             steps=args.steps,
@@ -468,13 +489,16 @@ def cmd_dry_run(args: argparse.Namespace) -> int:
         for name in presets:
             spec = TRACKS[name]
             seq, batch = _parse_point(spec.default_points[0])
-            for label, use_exl3, tree in (
-                ("base(bf16)", False, base_tree or REPO_ROOT),
-                ("head(exl3)", True, REPO_ROOT),
-            ):
+            base_modes = ("bf16", "bnb") if args.baseline == "all" else (resolve_baseline_mode(spec, args.baseline),)
+            checks: list[tuple[str, bool, str, Path]] = [
+                (f"base({mode})", False, mode, base_tree or REPO_ROOT) for mode in base_modes
+            ]
+            checks.append(("head(exl3)", True, "bf16", REPO_ROOT))
+            for label, use_exl3, base_mode, tree in checks:
                 cfg = build_run_config(
                     spec,
                     use_exl3=use_exl3,
+                    baseline=base_mode,
                     seq=seq,
                     batch=batch,
                     steps=args.steps,
@@ -483,7 +507,7 @@ def cmd_dry_run(args: argparse.Namespace) -> int:
                 _validate_yaml_on_tree(tree, cfg)
                 print(
                     f"[dry-run] {name:<16} {label:<10} OK -> {cfg['model_name_or_path']} "
-                    f"(use_grouped_gemm={cfg['use_grouped_gemm']})"
+                    f"(use_grouped_gemm={cfg['use_grouped_gemm']}, load_in_4bit={cfg.get('load_in_4bit', False)})"
                 )
     finally:
         if tmp_base is not None:
@@ -493,6 +517,7 @@ def cmd_dry_run(args: argparse.Namespace) -> int:
 
 def cmd_run(args: argparse.Namespace) -> int:
     spec = TRACKS[args.preset]
+    base_mode = resolve_baseline_mode(spec, args.baseline)
     if args.repeats < 1:
         raise SystemExit("--repeats must be >= 1")
     out = Path(args.out).resolve()
@@ -516,6 +541,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 cfg = build_run_config(
                     spec,
                     use_exl3=(side == "head"),
+                    baseline=base_mode,
                     seq=seq,
                     batch=batch,
                     steps=args.steps,
@@ -523,7 +549,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                     attn_implementation=args.attn,
                     seed=args.seed,
                 )
-                print(f"[bench] {args.preset} {point_key} {side}-{rep + 1} ...", flush=True)
+                side_tag = f"base({base_mode})" if side == "base" else "head(exl3)"
+                print(f"[bench] {args.preset} {point_key} {side_tag}-{rep + 1} ...", flush=True)
                 status, rec = _run_launch(tree, cfg, run_dir, args.timeout)
                 outcomes[side].append(status)
                 sides_data[side].append(rec)
@@ -532,6 +559,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         f"        {status}: peak_alloc={rec['peak_mem_allocated_gib']:.2f} GiB "
                         f"peak_res={rec['peak_mem_reserved_gib']:.2f} GiB "
                         f"tok/s={rec['tokens_per_second_per_gpu']:.1f} "
+                        f"ttfs={rec['time_to_first_step_s']:.1f}s "
                         f"loss1={rec['losses'][0]:.4f}",
                         flush=True,
                     )
@@ -554,12 +582,15 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "value_peak_res_gib": _med("head", "peak_mem_reserved_gib"),
                 "baseline_tok_s": _med("base", "tokens_per_second_per_gpu"),
                 "value_tok_s": _med("head", "tokens_per_second_per_gpu"),
+                "baseline_ttfs_s": _med("base", "time_to_first_step_s"),
+                "value_ttfs_s": _med("head", "time_to_first_step_s"),
             }
         )
 
     report = {
         "preset": args.preset,
         "track": spec.track,
+        "baseline_mode": base_mode,
         "base_model": spec.base_model,
         "exl3_model": f"{spec.exl3_model}@{spec.exl3_revision}",
         "base_commit": base_commit,
@@ -583,6 +614,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_cmd = sub.add_parser("print-command", help="Print the single dual-commit run.command for submission.yaml.")
     p_cmd.add_argument("preset", choices=sorted(TRACKS))
+    p_cmd.add_argument("--baseline", choices=BASELINE_CHOICES, default="auto")
     p_cmd.add_argument("--seq", type=int, default=2048)
     p_cmd.add_argument("--batch", type=int, default=1)
     p_cmd.add_argument("--steps", type=int, default=DEFAULT_STEPS)
@@ -591,6 +623,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_dry = sub.add_parser("dry-run", help="Validate generated configs through Halo's strict parser (CPU-only).")
     p_dry.add_argument("preset", choices=["all", *sorted(TRACKS)], default="all", nargs="?")
+    p_dry.add_argument("--baseline", choices=("all", *BASELINE_CHOICES), default="all")
     p_dry.add_argument(
         "--base", default=None, help="Optional base commit to export and validate base configs against."
     )
@@ -598,6 +631,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_run = sub.add_parser("run", help="Run interleaved base_commit vs HEAD benchmarks and write result.json.")
     p_run.add_argument("preset", choices=sorted(TRACKS))
+    p_run.add_argument("--baseline", choices=BASELINE_CHOICES, default="auto")
     p_run.add_argument(
         "--base", required=True, help="Base commit hash (e.g. f46dfdbb0bd1217101ed308fd449485d0602d01e)."
     )
