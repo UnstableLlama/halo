@@ -273,5 +273,48 @@ def test_a_bank_adapter_of_another_family_layout_is_refused(twin, tmp_path):
     assert not (tmp_path / "merged").exists()
 
 
+def test_gpt_oss_end_to_end_load_lora_backward_and_streaming_merge(tmp_path):
+    torch.manual_seed(0)
+    dense = tiny_family_model(TINY_MOE_FAMILIES["gpt_oss"]).eval()
+    exl3_dir, dense_dir, merged_dir = str(tmp_path / "exl3"), str(tmp_path / "dense"), str(tmp_path / "merged")
+    os.makedirs(exl3_dir)
+    write_exl3_twin(dense, exl3_dir)
+    dense.save_pretrained(dense_dir)
+
+    adapter_dir, input_ids, adapted = _saved_adapter(
+        exl3_dir, tmp_path, target_modules=r".*\.(q_proj|v_proj|experts\.(gate_proj|up_proj|down_proj))"
+    )
+    assert (adapted - dense(input_ids).logits).abs().max() > 1e-2
+
+    merge_peft_adapter(adapter_dir, merged_dir, base_model=dense_dir, verbose=False)
+    merged = AutoModelForCausalLM.from_pretrained(merged_dir, dtype=torch.float32).eval()
+    torch.testing.assert_close(merged(input_ids).logits, adapted, rtol=3e-3, atol=3e-3)
+
+
+def test_nemotron_h_end_to_end_load_lora_backward_and_streaming_merge(tmp_path):
+    torch.manual_seed(0)
+    dense = tiny_family_model(TINY_MOE_FAMILIES["nemotron_h"]).eval()
+    exl3_dir, dense_dir, merged_dir = str(tmp_path / "exl3"), str(tmp_path / "dense"), str(tmp_path / "merged")
+    os.makedirs(exl3_dir)
+    write_exl3_twin(dense, exl3_dir)
+    dense.save_pretrained(dense_dir)
+
+    # Inject a sibling vision_model EXL3 key to verify text-only loads ignore absent non-text towers.
+    shard = os.path.join(exl3_dir, "model.safetensors")
+    state = load_file(shard)
+    sample = next(k for k in state if k.endswith(".trellis"))
+    state["vision_model.blocks.0.attn.q_proj.trellis"] = state[sample].clone()
+    save_file(state, shard, metadata={"format": "pt"})
+
+    adapter_dir, input_ids, adapted = _saved_adapter(
+        exl3_dir, tmp_path, target_modules=r".*\.(q_proj|v_proj|experts\.(up_proj|down_proj))"
+    )
+    assert (adapted - dense(input_ids).logits).abs().max() > 1e-2
+
+    merge_peft_adapter(adapter_dir, merged_dir, base_model=dense_dir, verbose=False)
+    merged = AutoModelForCausalLM.from_pretrained(merged_dir, dtype=torch.float32).eval()
+    torch.testing.assert_close(merged(input_ids).logits, adapted, rtol=3e-3, atol=3e-3)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

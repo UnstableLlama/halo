@@ -20,9 +20,26 @@ from halo.kernels.exl3.linear import (
 from halo.kernels.exl3.trellis import decode_trellis
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM, grouped_mm, grouped_mm_grads
 
-# The (gate, up, down) names a conversion stores one expert's projections under, per family naming.
-EXPERT_PROJECTION_NAMES: tuple[tuple[str, str, str], ...] = (("gate_proj", "up_proj", "down_proj"), ("w1", "w3", "w2"))
+# The projection names a conversion stores one expert's linears under: (gate, up, down) for GLU banks and
+# (up, down) for gateless MLP banks (Nemotron-H).
+EXPERT_PROJECTION_NAMES: tuple[tuple[str, ...], ...] = (
+    ("gate_proj", "up_proj", "down_proj"),
+    ("w1", "w3", "w2"),
+    ("up_proj", "down_proj"),
+)
 _SCALE_BUFFER_NAMES = ("suh", "svh")
+
+
+def clamped_swiglu_gate(alpha: float, limit: float) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """GPT-OSS's clamped SwiGLU gate: ``(up.clamp(-limit, limit) + 1) * (gate * sigmoid(gate * alpha))`` with
+    ``gate <= limit``."""
+
+    def apply(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        clamped_gate = gate.clamp(max=limit)
+        clamped_up = up.clamp(min=-limit, max=limit)
+        return (clamped_up + 1) * (clamped_gate * torch.sigmoid(clamped_gate * alpha))
+
+    return apply
 
 
 class _MaskedGroupedMM(torch.autograd.Function):
@@ -255,18 +272,35 @@ class Exl3Experts(nn.Module):
         self,
         hidden_dim: int,
         intermediate_dim: int,
-        act_fn: Callable[[torch.Tensor], torch.Tensor],
-        projection_names: tuple[str, str, str],
+        act_fn: Callable[[torch.Tensor], torch.Tensor] | None,
+        projection_names: tuple[str, ...],
         expert_buffers: Sequence[Mapping[str, Mapping[str, torch.Tensor]]],
+        *,
+        gate_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ):
-        """``expert_buffers[e][projection]`` is that linear's EXL3 tensors, as ``Exl3Linear`` takes them."""
+        """``expert_buffers[e][projection]`` is that linear's EXL3 tensors, as ``Exl3Linear`` takes them. Three
+        ``projection_names`` build a gated GLU bank (using ``gate_fn(gate, up)`` when given, else ``act_fn(gate) * up``);
+        two build a gateless MLP bank (``act_fn(up)``)."""
         super().__init__()
+        if len(projection_names) not in (2, 3):
+            raise ValueError(
+                f"Exl3Experts expects 2 (up, down) or 3 (gate, up, down) projections, got {projection_names}."
+            )
+        if len(projection_names) == 2 and (act_fn is None or gate_fn is not None):
+            raise ValueError("A 2-projection gateless Exl3Experts bank requires act_fn and takes no gate_fn.")
+        if len(projection_names) == 3 and act_fn is None and gate_fn is None:
+            raise ValueError("A 3-projection GLU Exl3Experts bank requires act_fn or gate_fn.")
         self.num_experts = len(expert_buffers)
         self.hidden_dim = hidden_dim
         self.intermediate_dim = intermediate_dim
         self.act_fn = act_fn
+        self.gate_fn = gate_fn
         self.projection_names = projection_names
-        shapes = ((hidden_dim, intermediate_dim), (hidden_dim, intermediate_dim), (intermediate_dim, hidden_dim))
+        shapes = (
+            ((hidden_dim, intermediate_dim), (hidden_dim, intermediate_dim), (intermediate_dim, hidden_dim))
+            if len(projection_names) == 3
+            else ((hidden_dim, intermediate_dim), (intermediate_dim, hidden_dim))
+        )
         for expert_idx, buffers in enumerate(expert_buffers):
             expert = nn.Module()
             for name, (in_features, out_features) in zip(projection_names, shapes, strict=True):
@@ -293,12 +327,19 @@ class Exl3Experts(nn.Module):
             del self._modules[str(expert_idx)]
         return True
 
+    def _activate(self, gate: torch.Tensor | None, up: torch.Tensor) -> torch.Tensor:
+        if gate is None:
+            return self.act_fn(up)
+        if self.gate_fn is not None:
+            return self.gate_fn(gate, up)
+        return self.act_fn(gate) * up
+
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
     ) -> torch.Tensor:
         if self.is_stacked:
             return self._forward_stacked(hidden_states, top_k_index, top_k_weights)
-        gate_name, up_name, down_name = self.projection_names
+        gated = len(self.projection_names) == 3
         with torch.no_grad():
             expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
             expert_hit = expert_mask[: self.num_experts].sum(dim=(-1, -2)).nonzero().flatten().tolist()
@@ -309,7 +350,12 @@ class Exl3Experts(nn.Module):
             expert = self.get_submodule(str(expert_idx))
             top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
             routed = hidden_states[token_idx]
-            hidden = self.act_fn(expert.get_submodule(gate_name)(routed)) * expert.get_submodule(up_name)(routed)
+            if gated:
+                gate_name, up_name, down_name = self.projection_names
+                hidden = self._activate(expert.get_submodule(gate_name)(routed), expert.get_submodule(up_name)(routed))
+            else:
+                up_name, down_name = self.projection_names
+                hidden = self._activate(None, expert.get_submodule(up_name)(routed))
             expert_output = expert.get_submodule(down_name)(hidden) * top_k_weights[token_idx, top_k_pos, None]
             output.index_add_(0, token_idx, expert_output.to(output.dtype))
         return output
@@ -320,7 +366,6 @@ class Exl3Experts(nn.Module):
         output = torch.zeros_like(hidden_states)
         if not top_k_index.numel():
             return output
-        gate, up, down = (self.get_submodule(name) for name in self.projection_names)
         slot_expert = top_k_index.reshape(-1)
         slot_token = torch.arange(hidden_states.shape[0], device=hidden_states.device).repeat_interleave(
             top_k_index.shape[1]
@@ -337,7 +382,12 @@ class Exl3Experts(nn.Module):
         token = slot_token[order]
         valid_mask = (expert < self.num_experts).unsqueeze(-1)
         rows = hidden_states[token]
-        hidden = self.act_fn(gate(rows, expert, offsets, valid_mask)) * up(rows, expert, offsets, valid_mask)
+        if len(self.projection_names) == 3:
+            gate, up, down = (self.get_submodule(name) for name in self.projection_names)
+            hidden = self._activate(gate(rows, expert, offsets, valid_mask), up(rows, expert, offsets, valid_mask))
+        else:
+            up, down = (self.get_submodule(name) for name in self.projection_names)
+            hidden = self._activate(None, up(rows, expert, offsets, valid_mask))
         weight = torch.where(valid_mask, slot_weight[order, None], 0)
         expert_output = down(hidden, expert, offsets, valid_mask) * weight
         return output.index_add_(0, token, expert_output.to(output.dtype))

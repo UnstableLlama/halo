@@ -5,10 +5,17 @@ gradients back to the bank's input."""
 
 import pytest
 import torch
-from transformers import Qwen3MoeConfig
+from transformers import GptOssConfig, NemotronHConfig, Qwen3MoeConfig
+from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts
+from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHExperts
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeExperts
 
-from halo.kernels.exl3.experts import EXPERT_PROJECTION_NAMES, Exl3Experts, Exl3LinearBank
+from halo.kernels.exl3.experts import (
+    EXPERT_PROJECTION_NAMES,
+    Exl3Experts,
+    Exl3LinearBank,
+    clamped_swiglu_gate,
+)
 from halo.kernels.exl3.linear import BackwardWeightHold
 from tests.common.exl3_checkpoints import random_exl3_buffers
 
@@ -62,9 +69,12 @@ def _routing(tokens: int, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
     return index, torch.rand(tokens, top_k, generator=generator)
 
 
+_GLU_NAMES = tuple(names for names in EXPERT_PROJECTION_NAMES if len(names) == 3)
+
+
 @pytest.mark.parametrize("stack", [False, True])
 @pytest.mark.parametrize(("hidden", "intermediate"), [(128, 256), (96, 40)])
-@pytest.mark.parametrize("names", EXPERT_PROJECTION_NAMES)
+@pytest.mark.parametrize("names", _GLU_NAMES)
 def test_the_bank_computes_what_the_stacked_container_does(hidden, intermediate, names, stack):
     quantized, dense = _pair(hidden, intermediate, names, stack=stack)
     hidden_states = torch.randn(11, hidden, generator=torch.Generator().manual_seed(3))
@@ -180,6 +190,84 @@ def test_experts_of_differing_bitrates_stay_one_linear_each():
     assert bank(hidden_states, index, weights).abs().max() > 0
     with pytest.raises(ValueError, match="one shape, bitrate and codebook"):
         Exl3LinearBank([bank.get_submodule(f"{expert_idx}.{names[1]}") for expert_idx in range(_EXPERTS)])
+
+
+@pytest.mark.parametrize("stack", [False, True])
+def test_gpt_oss_clamped_swiglu_and_biases_match_dense_container(stack):
+    hidden, intermediate = 96, 40
+    config = GptOssConfig(
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        num_local_experts=_EXPERTS,
+        swiglu_alpha=1.702,
+        swiglu_limit=7.0,
+    )
+    dense = GptOssExperts(config)
+    names = ("gate_proj", "up_proj", "down_proj")
+    quantized = Exl3Experts(
+        hidden,
+        intermediate,
+        None,
+        names,
+        _buffers(hidden, intermediate, names, bias=True),
+        gate_fn=clamped_swiglu_gate(config.swiglu_alpha, config.swiglu_limit),
+    )
+    with torch.no_grad():
+        for expert_idx in range(_EXPERTS):
+            expert = quantized.get_submodule(str(expert_idx))
+            for linear in expert.children():
+                linear.dense_dtype = torch.float32
+            gate, up, down = (expert.get_submodule(name) for name in names)
+            dense.gate_up_proj[expert_idx, :, 0::2].copy_(gate.weight.T)
+            dense.gate_up_proj[expert_idx, :, 1::2].copy_(up.weight.T)
+            dense.down_proj[expert_idx].copy_(down.weight.T)
+            dense.gate_up_proj_bias[expert_idx, 0::2].copy_(gate.bias)
+            dense.gate_up_proj_bias[expert_idx, 1::2].copy_(up.bias)
+            dense.down_proj_bias[expert_idx].copy_(down.bias)
+    if stack:
+        assert quantized.stack_experts()
+    # Large input amplitude exercises the clamping at +/-7.0.
+    hidden_states = torch.randn(9, hidden, generator=torch.Generator().manual_seed(11)) * 12.0
+    index, weights = _routing(9, 2)
+    expected = dense(hidden_states, index, weights)
+    assert expected.abs().max() > 0
+    torch.testing.assert_close(quantized(hidden_states, index, weights), expected, rtol=2e-3, atol=2e-3)
+
+
+@pytest.mark.parametrize("stack", [False, True])
+def test_nemotron_gateless_mlp_with_latent_matches_dense_container(stack):
+    latent, intermediate = 64, 48
+    config = NemotronHConfig(
+        hidden_size=128,
+        moe_latent_size=latent,
+        moe_intermediate_size=intermediate,
+        n_routed_experts=_EXPERTS,
+        mlp_hidden_act="relu2",
+    )
+    dense = NemotronHExperts(config)
+    names = ("up_proj", "down_proj")
+    buffers = [
+        {
+            "up_proj": random_exl3_buffers(latent, intermediate, seed=2 * expert_idx),
+            "down_proj": random_exl3_buffers(intermediate, latent, seed=2 * expert_idx + 1),
+        }
+        for expert_idx in range(_EXPERTS)
+    ]
+    quantized = Exl3Experts(latent, intermediate, dense.act_fn, names, buffers)
+    with torch.no_grad():
+        for expert_idx in range(_EXPERTS):
+            expert = quantized.get_submodule(str(expert_idx))
+            for linear in expert.children():
+                linear.dense_dtype = torch.float32
+            dense.up_proj[expert_idx].copy_(expert.get_submodule("up_proj").weight)
+            dense.down_proj[expert_idx].copy_(expert.get_submodule("down_proj").weight)
+    if stack:
+        assert quantized.stack_experts()
+    hidden_states = torch.randn(9, latent, generator=torch.Generator().manual_seed(17))
+    index, weights = _routing(9, 2)
+    expected = dense(hidden_states, index, weights)
+    assert expected.abs().max() > 0
+    torch.testing.assert_close(quantized(hidden_states, index, weights), expected, rtol=1e-3, atol=1e-4)
 
 
 if __name__ == "__main__":

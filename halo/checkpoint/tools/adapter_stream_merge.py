@@ -398,8 +398,24 @@ def _expert_layers(
     return {name: _ExpertLayer(name, spec, dict.fromkeys(attrs, scaling), attrs) for name, attrs in experts.items()}
 
 
+def _resolve_bank_layer_name(layer_name: str, stored: dict[str, str]) -> str:
+    """The hub prefix corresponding to live expert-layer path ``layer_name`` when the base renames its backbone prefix
+    (e.g. Nemotron-H ``model.*`` stored as ``backbone.*``), deduced from sibling tensors in ``stored``."""
+    prefix = f"{layer_name}."
+    candidates = {
+        hub[: -len(suffix)].rstrip(".")
+        for live, hub in stored.items()
+        if live.startswith(prefix) and (suffix := live[len(prefix) :]) and hub.endswith(f".{suffix}")
+    }
+    return next(iter(candidates)) if len(candidates) == 1 else layer_name
+
+
 def _bank_layers(
-    banks: _ExpertHalves, config: dict, spec: MoEFamilySpec | None, base_dir: str
+    banks: _ExpertHalves,
+    config: dict,
+    spec: MoEFamilySpec | None,
+    base_dir: str,
+    stored: dict[str, str],
 ) -> dict[str, _ExpertLayer]:
     """The stacked EXL3 bank adapters as expert layers of the base's family layout: each container named where the
     layout roots its keys, each projection under its runtime attribute, scaled as PEFT built its module. Raises for a
@@ -427,7 +443,8 @@ def _bank_layers(
             halves[attr] = ab
             scalings[attr] = alpha / math.sqrt(rank) if use_rslora else alpha / rank
         layer_name = container.removesuffix(f".{matched_root}") if matched_root else container
-        layers[layer_name] = _ExpertLayer(layer_name, spec, scalings, halves)
+        hub_layer_name = _resolve_bank_layer_name(layer_name, stored)
+        layers[hub_layer_name] = _ExpertLayer(hub_layer_name, spec, scalings, halves)
     return layers
 
 
@@ -603,11 +620,6 @@ def _plan_merge(adapter_dir: str, config: dict, base_dir: str, trust_remote_code
     by_live_name.update({name: _replacement(saved) for name, saved in replacements.items()})
     model_type = detect_model_type(base_dir)
     spec = find_moe_family_spec(model_type)
-    layers = {
-        **_expert_layers(adapter.experts, config, spec, base_dir),
-        **_bank_layers(adapter.banks, config, spec, base_dir),
-    }
-    by_key = {key: layer for layer in layers.values() for key in layer.hub_shapes}
     sidecar = _read_balancing_sidecar(adapter_dir)
 
     base = _base_tensors(base_dir)
@@ -615,9 +627,14 @@ def _plan_merge(adapter_dir: str, config: dict, base_dir: str, trust_remote_code
     remedy = _unmergeable_remedy(bool(adapter.experts or adapter.banks))
     stored, tied = (
         _live_names(base_dir, base_shapes, by_live_name, trust_remote_code, remedy)
-        if by_live_name or sidecar
+        if by_live_name or sidecar or adapter.banks
         else _LiveNames({}, frozenset())
     )
+    layers = {
+        **_expert_layers(adapter.experts, config, spec, base_dir),
+        **_bank_layers(adapter.banks, config, spec, base_dir, stored),
+    }
+    by_key = {key: layer for layer in layers.values() for key in layer.hub_shapes}
     tied_rewrites = sorted(tied & set(by_live_name))
     if tied_rewrites:
         raise ValueError(

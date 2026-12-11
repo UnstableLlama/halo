@@ -52,13 +52,16 @@ converted `lm_head` drops its tie to the embedding, and `_retie_shared_weights` 
 
 ### MoE expert banks
 
-Transformers holds a MoE block's routed experts as one container of stacked parameters (`gate_up_proj [E, 2M, H]`,
-`down_proj [E, H, M]`), while a conversion stores one linear per expert and projection
-(`<container>.<e>.gate_proj.trellis`, `up_proj`, `down_proj`; or `w1` / `w3` / `w2` for gate / up / down). The quantizer
-groups those keys by container and replaces a plain-GLU stacked container with an `Exl3Experts`
-(`halo/kernels/exl3/experts.py`): one `Exl3Linear` per expert and projection, registered as `<e>.<projection>` so the
-weight loader fills them from the checkpoint's own keys. Containers that carry clamping or custom-GLU attributes
-(`limit`, `swiglu_limit`, `alpha`, `gate_up_proj_bias`, `down_proj_bias`) are refused loudly.
+Transformers holds a MoE block's routed experts as one container of stacked 3-D parameters (`gate_up_proj [E, 2M, H]`
+and `down_proj [E, H, M]` for standard GLU, `[E, H, 2M]` / `[E, M, H]` with `gate_up_proj_bias` / `down_proj_bias` for
+GPT-OSS clamped SwiGLU, or `up_proj [E, M, D_in]` and `down_proj [E, D_in, M]` for gateless MLP banks such as
+Nemotron-H), while a conversion stores one linear per expert and projection (`<container>.<e>.gate_proj.trellis`,
+`up_proj`, `down_proj`; `w1` / `w3` / `w2`; or `up_proj` / `down_proj` for gateless MLPs). The quantizer groups those
+keys by container and replaces supported stacked containers with an `Exl3Experts` (`halo/kernels/exl3/experts.py`):
+one `Exl3Linear` per expert and projection, registered as `<e>.<projection>` so the weight loader fills them from the
+checkpoint's own keys. Unsupported custom-gate or softcapped containers (such as Inkling 2) are refused loudly.
+When a composite EXL3 checkpoint is loaded into a text-only class (`text_only_model: true`), trellises under absent
+sibling vision/audio/MTP towers are skipped cleanly.
 
 `Exl3Experts` keeps the container's `forward(hidden_states, top_k_index, top_k_weights)` contract, including the
 `num_experts` index that routes a slot nowhere, and its `num_experts`, `hidden_dim`, `intermediate_dim` and `act_fn`. It
@@ -147,8 +150,10 @@ every routed expert of Gemma-4 26B-A4B.
 
 - Only plain data parallelism under `torchrun` or single-GPU `python` is supported. EP, TP, ETP, CP, PP,
   `accelerate launch`, and rollout-engine weight/adapter sync refuse EXL3 checkpoints.
-- Clamped or custom-GLU stacked expert containers (`deepseek_v4`, `step3p7`, `gpt_oss`, `glm5_next`) are refused;
-  plain-GLU MoEs (such as Gemma 4, Qwen3-MoE, Qwen3.5/3.6) are supported.
+- Unsupported custom-gate or softcapped stacked expert containers (such as `inkling2_loop`, which also quantizes its
+  embedding table) are refused; plain-GLU MoEs (Gemma 4, Qwen3-MoE, Qwen3.5/3.6, Mistral 4), GPT-OSS clamped SwiGLU
+  with per-expert biases (`gpt_oss`), and gateless ReLU² MLP banks (`nemotron_h`, via `text_only_model: true` on the VL
+  composite) are supported.
 - A stacked bank decodes all of its experts every pass, whether or not a batch routes to them, and holds one
   projection's dense bank (`[E, in, out]` at the run dtype) while it multiplies.
 - A bank adapter saves stacked factors, not the one-pair-per-expert keys a PEFT adapter trained on per-expert

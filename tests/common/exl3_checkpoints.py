@@ -93,6 +93,12 @@ def write_exl3_twin(
     for seed, (name, module) in enumerate(list(dense.named_modules())):
         if isinstance(getattr(module, "gate_up_proj", None), nn.Parameter):
             _write_expert_bank(state, name, module, expert_projections, bitrate, codebook, seed)
+        elif (
+            isinstance(getattr(module, "up_proj", None), nn.Parameter)
+            and isinstance(getattr(module, "down_proj", None), nn.Parameter)
+            and module.up_proj.dim() == 3
+        ):
+            _write_gateless_expert_bank(state, name, module, bitrate, codebook, seed)
         if not isinstance(module, nn.Linear):
             continue
         quantized = Exl3Linear(
@@ -147,12 +153,17 @@ def _write_expert_bank(
     codebook: str,
     seed: int,
 ) -> None:
-    """Replace the container's stacked parameters in ``state`` with per-expert EXL3 tensors. The stacked layout is
-    ``[expert, out, in]``, the fused parameter holding gate's output rows before up's."""
-    hidden, intermediate = container.hidden_dim, container.intermediate_dim
+    """Replace the container's stacked GLU parameters in ``state`` with per-expert EXL3 tensors. Handles both standard
+    ``F.linear`` ``[E, 2M, H]`` banks and GPT-OSS interleaved matmul ``[E, H, 2M]`` banks with biases."""
+    interleaved = getattr(container, "down_proj_bias", None) is not None
+    if interleaved:
+        hidden, intermediate = container.hidden_size, container.intermediate_size
+    else:
+        hidden, intermediate = container.hidden_dim, container.intermediate_dim
     shapes = ((hidden, intermediate), (hidden, intermediate), (intermediate, hidden))
     for expert_idx in range(container.num_experts):
         decoded = []
+        biases = []
         for position, (projection, (in_features, out_features)) in enumerate(
             zip(expert_projections, shapes, strict=True)
         ):
@@ -164,7 +175,57 @@ def _write_expert_bank(
                     out_features,
                     bitrate=bitrate,
                     codebook=codebook,
+                    bias=interleaved,
+                    bias_dtype=container.down_proj.dtype,
                     seed=1000 * (seed + 1) + 3 * expert_idx + position,
+                ),
+            )
+            quantized.dense_dtype = container.down_proj.dtype
+            decoded.append(quantized.weight)
+            if interleaved:
+                biases.append(quantized.bias)
+            prefix = f"{name}.{expert_idx}.{projection}"
+            state.update({f"{prefix}.{key}": value for key, value in quantized.state_dict().items()})
+        with torch.no_grad():
+            if interleaved:
+                container.gate_up_proj[expert_idx, :, 0::2].copy_(decoded[0].T)
+                container.gate_up_proj[expert_idx, :, 1::2].copy_(decoded[1].T)
+                container.down_proj[expert_idx].copy_(decoded[2].T)
+                container.gate_up_proj_bias[expert_idx, 0::2].copy_(biases[0])
+                container.gate_up_proj_bias[expert_idx, 1::2].copy_(biases[1])
+                container.down_proj_bias[expert_idx].copy_(biases[2])
+            else:
+                container.gate_up_proj[expert_idx].copy_(torch.cat(decoded[:2], dim=0))
+                container.down_proj[expert_idx].copy_(decoded[2])
+    del state[f"{name}.gate_up_proj"], state[f"{name}.down_proj"]
+    if interleaved:
+        del state[f"{name}.gate_up_proj_bias"], state[f"{name}.down_proj_bias"]
+
+
+def _write_gateless_expert_bank(
+    state: dict[str, torch.Tensor],
+    name: str,
+    container: nn.Module,
+    bitrate: float,
+    codebook: str,
+    seed: int,
+) -> None:
+    """Replace a gateless 2-projection expert container's ``[E, M, D_in]`` / ``[E, D_in, M]`` parameters (Nemotron-H)
+    with per-expert EXL3 tensors."""
+    intermediate, hidden = container.up_proj.shape[1], container.up_proj.shape[2]
+    shapes = (("up_proj", hidden, intermediate), ("down_proj", intermediate, hidden))
+    for expert_idx in range(container.num_experts):
+        decoded = []
+        for position, (projection, in_features, out_features) in enumerate(shapes):
+            quantized = Exl3Linear(
+                in_features,
+                out_features,
+                random_exl3_buffers(
+                    in_features,
+                    out_features,
+                    bitrate=bitrate,
+                    codebook=codebook,
+                    seed=1000 * (seed + 1) + 2 * expert_idx + position,
                 ),
             )
             quantized.dense_dtype = container.down_proj.dtype
@@ -172,6 +233,6 @@ def _write_expert_bank(
             prefix = f"{name}.{expert_idx}.{projection}"
             state.update({f"{prefix}.{key}": value for key, value in quantized.state_dict().items()})
         with torch.no_grad():
-            container.gate_up_proj[expert_idx].copy_(torch.cat(decoded[:2], dim=0))
-            container.down_proj[expert_idx].copy_(decoded[2])
-    del state[f"{name}.gate_up_proj"], state[f"{name}.down_proj"]
+            container.up_proj[expert_idx].copy_(decoded[0])
+            container.down_proj[expert_idx].copy_(decoded[1])
+    del state[f"{name}.up_proj"], state[f"{name}.down_proj"]

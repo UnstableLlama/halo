@@ -14,10 +14,16 @@ from transformers.quantizers.auto import AUTO_QUANTIZATION_CONFIG_MAPPING, AUTO_
 from transformers.quantizers.base import HfQuantizer
 from transformers.utils.quantization_config import QuantizationConfigMixin
 
-from halo.kernels.exl3.experts import EXPERT_PROJECTION_NAMES, Exl3Experts, Exl3LinearBank, warm_expert_matmul
+from halo.kernels.exl3.experts import (
+    EXPERT_PROJECTION_NAMES,
+    Exl3Experts,
+    Exl3LinearBank,
+    clamped_swiglu_gate,
+    warm_expert_matmul,
+)
 from halo.kernels.exl3.linear import EXL3_BUFFER_NAMES, Exl3Linear, warm_block_rotation
 from halo.kernels.exl3.trellis import warm_trellis_decode
-from halo.model_loading.checkpoint_keys import build_key_plan, resolve_model_conversions
+from halo.model_loading.checkpoint_keys import build_key_plan, is_expert_bank_merge, resolve_model_conversions
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.runtime.ranks import is_global_main_process
 
@@ -35,9 +41,23 @@ _SAFETENSORS_DTYPES = {
     "BF16": torch.bfloat16,
     "F32": torch.float32,
 }
-# Attributes marking a stacked expert container with clamping, custom GLU or fused biases that plain ``Exl3Experts``
-# does not implement.
+# Attributes marking a stacked expert container with clamping, custom GLU or fused biases outside the exact
+# GPT-OSS clamped-SwiGLU pattern that ``Exl3Experts`` implements.
 _UNSUPPORTED_EXPERT_ATTRS = ("limit", "swiglu_limit", "alpha", "gate_up_proj_bias", "down_proj_bias")
+# Top-level non-text tower roots a composite EXL3 checkpoint carries that a text-only class intentionally drops.
+_NON_TEXT_TOWER_ROOTS = frozenset(
+    {
+        "vision_model",
+        "vision_tower",
+        "visual",
+        "multi_modal_projector",
+        "mlp1",
+        "audio_tower",
+        "sound_encoder",
+        "sound_projection",
+        "mtp",
+    }
+)
 
 
 class Exl3Config(QuantizationConfigMixin):
@@ -94,6 +114,13 @@ def _is_ignored_unexpected(model: nn.Module, key: str) -> bool:
     return any(re.search(pattern, key) for pattern in patterns)
 
 
+def _is_absent_sibling_tower(model: nn.Module, prefix: str) -> bool:
+    """Whether ``prefix`` sits under a vision/audio/MTP tower that ``model`` (e.g. a text-only load of a composite
+    EXL3 checkpoint) does not carry."""
+    root = prefix.split(".", 1)[0]
+    return root in _NON_TEXT_TOWER_ROOTS and root not in model._modules
+
+
 class Exl3Quantizer(HfQuantizer):
     """Loads a converted checkpoint as stored: the base stays frozen in EXL3 form, gradients flow through it."""
 
@@ -124,11 +151,13 @@ class Exl3Quantizer(HfQuantizer):
                 f"{model.config.name_or_path or 'The checkpoint'} declares quant_method {EXL3_QUANT_METHOD!r} but "
                 f"stores no trellis tensor."
             )
-        # Planned as the dense key each module replaced, so a family's renames carry the module to its live name.
+        # Planned as the dense key each module replaced, so a family's renames carry the module to its live name while
+        # per-expert bank merges stay unmerged so each expert linear routes to its container.
+        conversions = [c for c in resolve_model_conversions(model, add_legacy=True) if not is_expert_bank_merge(c)]
         plan = build_key_plan(
             (f"{prefix}.weight" for prefix in converted),
             model.state_dict().keys(),
-            resolve_model_conversions(model, add_legacy=True),
+            conversions,
             getattr(model, "base_model_prefix", None),
         )
         modules = dict(model.named_modules())
@@ -145,7 +174,9 @@ class Exl3Quantizer(HfQuantizer):
             expert = _EXPERT_PREFIX.fullmatch(renamed) or _EXPERT_PREFIX.fullmatch(prefix)
             if expert and _is_stacked_expert_bank(modules.get(expert[1])):
                 banks.setdefault(expert[1], {}).setdefault(int(expert[2]), {})[expert[3]] = buffers
-            elif _is_ignored_unexpected(model, f"{prefix}{_TRELLIS_SUFFIX}"):
+            elif _is_ignored_unexpected(model, f"{prefix}{_TRELLIS_SUFFIX}") or _is_absent_sibling_tower(
+                model, prefix
+            ):
                 continue
             else:
                 unplaced.append(prefix)
@@ -154,6 +185,11 @@ class Exl3Quantizer(HfQuantizer):
                 f"{len(unplaced)} EXL3 tensor(s) have no nn.Linear in {type(model).__name__} (first: "
                 f"{sorted(unplaced)[0]}) and are not an expert of a stacked expert container. A projection the "
                 f"converter splits out of a fused one is not loadable."
+            )
+        if not replaced and not banks:
+            raise ValueError(
+                f"{model.config.name_or_path or 'The checkpoint'} stores {len(converted)} EXL3 tensor(s), none of "
+                f"which maps onto {type(model).__name__}."
             )
         for name, experts in banks.items():
             model.set_submodule(name, _build_exl3_experts(name, modules[name], experts))
@@ -179,34 +215,86 @@ class Exl3Quantizer(HfQuantizer):
 
 
 def _is_stacked_expert_bank(module: nn.Module | None) -> bool:
-    """Whether ``module`` holds routed experts the Transformers v5 way: fused gate/up and down as 3-D parameters."""
-    return all(isinstance(getattr(module, name, None), nn.Parameter) for name in ("gate_up_proj", "down_proj"))
+    """Whether ``module`` holds routed experts the Transformers v5 way: 3-D ``(gate_up_proj, down_proj)`` for a GLU
+    bank or 3-D ``(up_proj, down_proj)`` for a gateless MLP bank."""
+    down = getattr(module, "down_proj", None)
+    if not (isinstance(down, nn.Parameter) and down.dim() == 3):
+        return False
+    return any(
+        isinstance(param, nn.Parameter) and param.dim() == 3
+        for param in (getattr(module, "gate_up_proj", None), getattr(module, "up_proj", None))
+    )
+
+
+def _is_clamped_swiglu_container(container: nn.Module) -> bool:
+    """Whether ``container`` is GPT-OSS's clamped SwiGLU expert bank (``alpha`` + ``limit``, no ``act_fn``)."""
+    return (
+        isinstance(getattr(container, "gate_up_proj", None), nn.Parameter)
+        and getattr(container, "alpha", None) is not None
+        and getattr(container, "limit", None) is not None
+        and getattr(container, "act_fn", None) is None
+        and getattr(container, "swiglu_limit", None) is None
+    )
 
 
 def _build_exl3_experts(
     name: str, container: nn.Module, experts: dict[int, dict[str, dict[str, torch.Tensor]]]
 ) -> Exl3Experts:
-    """The stand-in for ``container`` over the per-expert tensors found for it. Raises unless ``container`` uses
-    plain ``act_fn(gate) * up`` GLU and every expert carries one complete (gate, up, down) set under a single
-    naming."""
-    unsupported_attrs = [attr for attr in _UNSUPPORTED_EXPERT_ATTRS if getattr(container, attr, None) is not None]
-    if unsupported_attrs:
-        raise ValueError(
-            f"{name} ({type(container).__name__}) carries {unsupported_attrs}, which Exl3Experts does not implement "
-            f"(clamped or custom GLU / fused expert biases): loading it as Exl3Experts would silently change the "
-            f"layer's math."
-        )
-    missing_attrs = [
-        attr for attr in ("num_experts", "hidden_dim", "intermediate_dim", "act_fn") if not hasattr(container, attr)
-    ]
-    if missing_attrs:
-        raise ValueError(f"{name} ({type(container).__name__}) lacks {missing_attrs} required to build Exl3Experts.")
+    """The stand-in for ``container`` over the per-expert tensors found for it. Supports plain ``act_fn(gate) * up``
+    GLU banks, GPT-OSS clamped SwiGLU banks (with per-expert biases), and gateless ``act_fn(up)`` MLP banks
+    (Nemotron-H); refuses any other custom gate or incomplete bank."""
+    clamped_swiglu = _is_clamped_swiglu_container(container)
+    gateless_mlp = (
+        isinstance(getattr(container, "up_proj", None), nn.Parameter)
+        and getattr(container, "gate_up_proj", None) is None
+    )
+    if not clamped_swiglu:
+        unsupported_attrs = [attr for attr in _UNSUPPORTED_EXPERT_ATTRS if getattr(container, attr, None) is not None]
+        act_obj = getattr(container, "act_fn", None)
+        custom_act = [attr for attr in ("gate_softcap", "up_softcap", "limit", "alpha") if hasattr(act_obj, attr)]
+        if unsupported_attrs or custom_act:
+            markers = [*unsupported_attrs, *(f"act_fn.{attr}" for attr in custom_act)]
+            raise ValueError(
+                f"{name} ({type(container).__name__}) carries {markers}, which Exl3Experts does not implement "
+                f"(clamped or custom GLU / fused expert biases): loading it as Exl3Experts would silently change the "
+                f"layer's math."
+            )
+
+    if clamped_swiglu:
+        required = ("num_experts", "hidden_size", "intermediate_size", "alpha", "limit")
+        if missing := [attr for attr in required if not hasattr(container, attr)]:
+            raise ValueError(f"{name} ({type(container).__name__}) lacks {missing} required to build Exl3Experts.")
+        hidden_dim, intermediate_dim = container.hidden_size, container.intermediate_size
+        act_fn = None
+        gate_fn = clamped_swiglu_gate(float(container.alpha), float(container.limit))
+        expected_projs = 3
+    elif gateless_mlp:
+        if missing := [attr for attr in ("num_experts", "act_fn") if not hasattr(container, attr)]:
+            raise ValueError(f"{name} ({type(container).__name__}) lacks {missing} required to build Exl3Experts.")
+        # Read input/intermediate widths off the 3-D parameter so latent-projected banks (Nemotron-H) get latent_size.
+        intermediate_dim, hidden_dim = container.up_proj.shape[1], container.up_proj.shape[2]
+        if tuple(container.down_proj.shape) != (container.num_experts, hidden_dim, intermediate_dim):
+            raise ValueError(
+                f"{name} ({type(container).__name__}) has down_proj shape {tuple(container.down_proj.shape)}, "
+                f"expected {(container.num_experts, hidden_dim, intermediate_dim)}."
+            )
+        act_fn, gate_fn = container.act_fn, None
+        expected_projs = 2
+    else:
+        required = ("num_experts", "hidden_dim", "intermediate_dim", "act_fn")
+        if missing := [attr for attr in required if not hasattr(container, attr)]:
+            raise ValueError(f"{name} ({type(container).__name__}) lacks {missing} required to build Exl3Experts.")
+        hidden_dim, intermediate_dim = container.hidden_dim, container.intermediate_dim
+        act_fn, gate_fn = container.act_fn, None
+        expected_projs = 3
+
     found = {projection for projections in experts.values() for projection in projections}
-    names = next((names for names in EXPERT_PROJECTION_NAMES if set(names) == found), None)
+    candidates = tuple(names for names in EXPERT_PROJECTION_NAMES if len(names) == expected_projs)
+    names = next((names for names in candidates if set(names) == found), None)
     if names is None:
+        role = "(gate, up, down)" if expected_projs == 3 else "(up, down)"
         raise ValueError(
-            f"{name}: the EXL3 expert projections {sorted(found)} are not one (gate, up, down) set of "
-            f"EXPERT_PROJECTION_NAMES {EXPERT_PROJECTION_NAMES}."
+            f"{name}: the EXL3 expert projections {sorted(found)} are not one {role} set of {candidates}."
         )
     incomplete = [
         expert_idx for expert_idx in range(container.num_experts) if set(experts.get(expert_idx, ())) != set(names)
@@ -217,12 +305,25 @@ def _build_exl3_experts(
             f"{container.num_experts}, and experts {incomplete} lack one of {names}. A bank loads quantized whole "
             f"or not at all."
         )
+    if getattr(container, "down_proj_bias", None) is not None:
+        missing_bias = [
+            f"{expert_idx}.{proj}"
+            for expert_idx in range(container.num_experts)
+            for proj in names
+            if "bias" not in experts[expert_idx][proj]
+        ]
+        if missing_bias:
+            raise ValueError(
+                f"{name} ({type(container).__name__}) expects expert biases, but EXL3 tensors lack bias on "
+                f"{missing_bias[:4]}."
+            )
     return Exl3Experts(
-        container.hidden_dim,
-        container.intermediate_dim,
-        container.act_fn,
+        hidden_dim,
+        intermediate_dim,
+        act_fn,
         names,
         [experts[expert_idx] for expert_idx in range(container.num_experts)],
+        gate_fn=gate_fn,
     )
 
 
