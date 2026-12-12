@@ -6,6 +6,7 @@ import contextlib
 import logging
 import os
 import shutil
+import stat
 from collections.abc import Collection, Iterable, Mapping, Sequence
 
 import torch
@@ -115,7 +116,12 @@ def copy_checkpoint_aux_files(
         ):
             continue
         if is_dir:
-            shutil.copytree(src, os.path.join(output_dir, name), dirs_exist_ok=True)
+            dst_dir = os.path.join(output_dir, name)
+            shutil.copytree(src, dst_dir, dirs_exist_ok=True)
+            for root, _, files in os.walk(dst_dir):
+                os.chmod(root, stat.S_IMODE(os.stat(root).st_mode) | stat.S_IWUSR)
+                for file in files:
+                    apply_umask_mode(os.path.join(root, file))
             if verbose:
                 logger.info(f"Copied: {name}/")
             continue
@@ -130,7 +136,9 @@ def copy_checkpoint_aux_files(
         if (skip_as_weight and not keep_as_sidecar) or is_atomic_staging_file(name):
             continue
         if os.path.isfile(src):
-            shutil.copy2(src, os.path.join(output_dir, name))
+            dst = os.path.join(output_dir, name)
+            shutil.copy2(src, dst)
+            apply_umask_mode(dst)
             if verbose:
                 logger.info(f"Copied: {name}")
     tag_exported_model_card(output_dir, source_dir=input_dir)

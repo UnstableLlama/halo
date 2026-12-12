@@ -1,6 +1,9 @@
 """copy_checkpoint_aux_files: weight artifacts are skipped, resume sidecars survive, module directories ride whole.
 ``.pth`` sits on both sides, so the sidecar exemption is by name."""
 
+import os
+import stat
+
 import pytest
 import torch
 from huggingface_hub.constants import REPOCARD_NAME
@@ -259,6 +262,31 @@ def test_an_output_directory_inside_the_input_is_refused(checkpoint_dir):
     nested.mkdir()
     with pytest.raises(ValueError, match="inside input_dir"):
         copy_checkpoint_aux_files(str(checkpoint_dir), str(nested))
+
+
+def test_read_only_cached_aux_files_copy_writable(tmp_path):
+    """HuggingFace Xet cache blobs carry ``0o444``; the export overwrites ``tokenizer.json`` and ``config.json`` in
+    place right after ``copy_checkpoint_aux_files``."""
+    src = tmp_path / "xet_snapshot"
+    src.mkdir()
+    (src / "tokenizer.json").write_text('{"old": true}')
+    (src / "1_Pooling").mkdir()
+    (src / "1_Pooling" / "config.json").write_text('{"pooling": 1}')
+    os.chmod(src / "tokenizer.json", 0o444)
+    os.chmod(src / "1_Pooling" / "config.json", 0o444)
+    os.chmod(src / "1_Pooling", 0o555)
+    out = tmp_path / "exported"
+    out.mkdir()
+    try:
+        copy_checkpoint_aux_files(str(src), str(out), include_resume_sidecars=False)
+        assert stat.S_IMODE((out / "tokenizer.json").stat().st_mode) & stat.S_IWUSR
+        assert stat.S_IMODE((out / "1_Pooling").stat().st_mode) & stat.S_IWUSR
+        assert stat.S_IMODE((out / "1_Pooling" / "config.json").stat().st_mode) & stat.S_IWUSR
+        (out / "tokenizer.json").write_text('{"fresh": true}')
+    finally:
+        os.chmod(src / "1_Pooling", 0o755)
+        os.chmod(src / "1_Pooling" / "config.json", 0o644)
+        os.chmod(src / "tokenizer.json", 0o644)
 
 
 if __name__ == "__main__":
