@@ -120,12 +120,13 @@ loading the EXL3 base, streaming or in memory.
 
 ## Data parallelism
 
-Every rank holds a whole quantized base, so plain data parallelism skips FSDP2 and takes the gradient sync a
-bitsandbytes QLoRA base takes ([Data Parallelism](../parallelism/data-parallelism.md)): each rank keeps every adapter
-whole, every floating-point parameter starts from rank 0's copy, and the trainer averages the trainable gradients once
-a step. The FSDP shaping knobs raise as they do under QLoRA. The trellises and scales are buffers, so
-`has_packed_quantized_params` is false for an EXL3 base and `has_exl3_layers` selects the route; rollout-engine weight
-sync, adapter sync and `accelerate launch` refuse EXL3 explicitly.
+Every rank holds a whole quantized base, so plain data parallelism (under `torchrun` or plain `accelerate launch`)
+and Ulysses Context Parallelism (`context_parallel_size > 1` on non-hybrid models) skip FSDP2 and DDP wrapping and
+take the gradient sync a bitsandbytes QLoRA base takes ([Data Parallelism](../parallelism/data-parallelism.md)): each
+rank keeps every adapter whole, every floating-point parameter starts from rank 0's copy, and the trainer averages the
+trainable gradients once a step. The FSDP shaping knobs raise as they do under QLoRA. The trellises and scales are
+buffers, so `has_packed_quantized_params` is false for an EXL3 base and `has_exl3_layers` selects the route;
+Accelerate FSDP, rollout-engine weight sync, and adapter sync refuse EXL3 explicitly.
 
 `tests/gpu/trainers/lora/test_exl3_bank_lora_grad_sync.py` holds one step's averaged gradient on two ranks to a
 reference from a second copy of the model, verifies one gradient sweep per step with no FSDP2/DDP wrap and identical
@@ -141,7 +142,7 @@ every routed expert of Gemma-4 26B-A4B.
 | Seam | Behavior over an EXL3 checkpoint |
 |---|---|
 | `reject_undecodable_quantization` (`quantization_routes.py`) | Accepts `quant_method: "exl3"` alongside `"bitsandbytes"` |
-| `reject_unsupported_exl3_load` (`load_rules.py`) | Raises under EP / TP / ETP / CP / PP, grouped-GEMM MoE loaders, `accelerate launch`, bitsandbytes config, `init_from_scratch` or low-precision compute |
+| `reject_unsupported_exl3_load` (`load_rules.py`) | Raises under EP / TP / ETP / PP, grouped-GEMM MoE loaders, Accelerate FSDP, bitsandbytes config, `init_from_scratch` or low-precision compute |
 | `load_distributed_model`, plain data parallelism | The whole-model `from_pretrained` keeps every `Exl3Linear` and `Exl3Experts`; dense parameters load at the run dtype |
 | `sanitize_liger_config` (`liger/dispatch.py`) | Forces `fused_linear_cross_entropy: false` so Liger never reads `lm_head.weight` every step |
 | `configure_adapter_training` | Raises when no adapter would be created: the quantized linears hold no parameter, so a full fine-tune would train only embeddings and norms |
@@ -149,8 +150,9 @@ every routed expert of Gemma-4 26B-A4B.
 
 ## Limitations
 
-- Only plain data parallelism under `torchrun` or single-GPU `python` is supported. EP, TP, ETP, CP, PP,
-  `accelerate launch`, and rollout-engine weight/adapter sync refuse EXL3 checkpoints.
+- Plain data parallelism (`torchrun` or plain `accelerate launch`), single-GPU `python`, and Ulysses Context
+  Parallelism (`context_parallel_size > 1` on non-hybrid models) are supported. EP, TP, ETP, PP, Accelerate FSDP,
+  hybrid CP, and rollout-engine weight/adapter sync refuse EXL3 checkpoints.
 - Unsupported custom-gate or softcapped stacked expert containers (such as `inkling2_loop`, which also quantizes its
   embedding table) are refused; plain-GLU MoEs (Gemma 4, Qwen3-MoE, Qwen3.5/3.6, Mistral 4), GPT-OSS clamped SwiGLU
   with per-expert biases (`gpt_oss`), and gateless ReLU² MLP banks (`nemotron_h`, via `text_only_model: true` on the VL

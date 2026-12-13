@@ -136,13 +136,17 @@ class ModeSetupMixin:
             mode = "EP"
         elif self._accelerate_manages_wrap:
             if has_exl3_layers(self.model):
-                raise ValueError(
-                    "An EXL3 quantized base is not supported under 'accelerate launch': Accelerate DDP broadcasts "
-                    "every EXL3 trellis buffer on every forward, and Accelerate FSDP wraps the base instead of "
-                    "skipping FSDP2. Launch multi-GPU EXL3 runs with 'torchrun'."
-                )
-            reject_ep_layers_under_accelerate(self._ep_layers())
-            self._log_accelerate_managed_wrap()
+                if self._accelerate_manages_fsdp:
+                    raise ValueError(
+                        "An EXL3 quantized base is not supported under Accelerate FSDP: Accelerate FSDP wraps the "
+                        "base instead of skipping FSDP2. Launch multi-GPU EXL3 runs with 'torchrun' or plain "
+                        "'accelerate launch' (DDP)."
+                    )
+                if config.stage_world_size > 1:
+                    self._install_qlora_grad_sync("data parallel")
+            else:
+                reject_ep_layers_under_accelerate(self._ep_layers())
+                self._log_accelerate_managed_wrap()
         elif config.stage_world_size > 1:
             if has_packed_quantized_params(self.model) or has_exl3_layers(self.model):
                 self._install_qlora_grad_sync("data parallel")

@@ -18,7 +18,7 @@ from halo.distributed.tensor_parallel.parallelize_attention import (
     reject_unshardable_tp_model,
     validate_tp_head_divisibility,
 )
-from halo.env import is_accelerate_launch
+from halo.env import is_accelerate_fsdp_launch, is_accelerate_launch
 from halo.kernels.lowp.spec import LowpSpec
 from halo.model_loading.exl3_quantizer import is_exl3_config
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError, instantiate_on_meta
@@ -275,24 +275,24 @@ def _reject_lowp_experts_without_ep_layers(lowp: LowpSpec, model_config, *, wrap
 def reject_unsupported_exl3_load(
     pc: ParallelismConfig, model_config, *, quantization_config, init_from_scratch: bool, wraps_experts: bool
 ) -> None:
-    """Refuse an EXL3 conversion outside the one load that keeps its layers quantized: the whole-model
-    ``from_pretrained`` of plain data parallelism under ``torchrun`` or single-process Python. A dense checkpoint
-    passes untouched."""
+    """Refuse an EXL3 conversion outside the loads that keep its layers quantized: plain data parallelism (under
+    ``torchrun``, single-process Python, or plain ``accelerate launch``) and Context Parallelism (``cp_size > 1``)
+    without grouped-GEMM EP layers. A dense checkpoint passes untouched."""
     if not is_exl3_config(model_config):
         return
-    if pc.has_ep_group or pc.is_tp_mode or pc.is_pp_mode or pc.is_cp_mode or pc.is_expert_tp_mode or wraps_experts:
+    if pc.has_ep_group or pc.is_tp_mode or pc.is_pp_mode or pc.is_expert_tp_mode or wraps_experts:
         raise ValueError(
             "An EXL3 quantized base (quant_method 'exl3' in the checkpoint's config.json) is not supported with "
-            "EP / TP / ETP / CP / PP or the grouped-GEMM MoE loaders: they materialize plain dense weights off "
+            "EP / TP / ETP / PP or the grouped-GEMM MoE loaders: they materialize plain dense weights off "
             "the shards, and an EXL3 checkpoint stores trellis tensors in their place. Train LoRA over it under "
-            "plain data parallelism (use_grouped_gemm: false, no expert/tensor/context/pipeline parallel size), or "
-            "point model_name_or_path at the dense checkpoint the conversion was made from."
+            "plain data parallelism or Context Parallelism (use_grouped_gemm: false, no expert/tensor/pipeline "
+            "parallel size), or point model_name_or_path at the dense checkpoint the conversion was made from."
         )
-    if is_accelerate_launch():
+    if is_accelerate_fsdp_launch():
         raise ValueError(
-            "An EXL3 quantized base is not supported under 'accelerate launch': Accelerate DDP broadcasts every "
-            "EXL3 trellis buffer on every forward, and Accelerate FSDP wraps the base instead of skipping FSDP2. "
-            "Launch multi-GPU EXL3 runs with 'torchrun', or single-GPU runs with 'python'."
+            "An EXL3 quantized base is not supported under Accelerate FSDP: Accelerate FSDP wraps the base instead "
+            "of skipping FSDP2. Launch multi-GPU EXL3 runs with 'torchrun' or plain 'accelerate launch' (DDP), "
+            "or single-GPU runs with 'python'."
         )
     if quantization_config is not None:
         raise ValueError(

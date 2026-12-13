@@ -179,19 +179,32 @@ def test_rollout_sync_and_fsdp_knobs_refuse_exl3(twin):
 
 @pytest.mark.parametrize(
     "parallelism",
-    [{"tp_size": 2}, {"cp_size": 2}, {"pp_size": 2}, {"ep_size": 2}, {"expert_tp_size": 2}],
+    [{"tp_size": 2}, {"pp_size": 2}, {"ep_size": 2}, {"expert_tp_size": 2}],
     ids=lambda parallelism: next(iter(parallelism)),
 )
-def test_an_exl3_base_is_refused_outside_plain_data_parallelism(parallelism):
+def test_an_exl3_base_is_refused_outside_plain_data_and_context_parallelism(parallelism):
     model_config = types.SimpleNamespace(quantization_config={"quant_method": "exl3"})
     pc = make_parallelism_config(world_size=8, gpus_per_node=4, **parallelism)
-    with pytest.raises(ValueError, match=r"EXL3 quantized base.*plain data parallelism"):
+    with pytest.raises(ValueError, match=r"EXL3 quantized base.*plain data parallelism or Context Parallelism"):
         reject_unsupported_exl3_load(
             pc, model_config, quantization_config=None, init_from_scratch=False, wraps_experts=False
         )
 
 
-def test_an_exl3_base_is_refused_under_grouped_gemm_bnb_lowp_accelerate_and_random_init(twin):
+def test_an_exl3_base_accepts_context_parallelism_and_plain_accelerate_launch():
+    model_config = types.SimpleNamespace(quantization_config={"quant_method": "exl3"})
+    cp_pc = make_parallelism_config(world_size=4, gpus_per_node=4, cp_size=2)
+    reject_unsupported_exl3_load(
+        cp_pc, model_config, quantization_config=None, init_from_scratch=False, wraps_experts=False
+    )
+    dp_pc = make_parallelism_config(world_size=2, gpus_per_node=2)
+    with patch("halo.model_loading.parallel.load_rules.is_accelerate_fsdp_launch", return_value=False):
+        reject_unsupported_exl3_load(
+            dp_pc, model_config, quantization_config=None, init_from_scratch=False, wraps_experts=False
+        )
+
+
+def test_an_exl3_base_is_refused_under_grouped_gemm_bnb_lowp_accelerate_fsdp_and_random_init(twin):
     _, directory = twin
     with pytest.raises(ValueError, match="incompatible with an EXL3 quantized base"):
         _halo_load(directory, torch.float32, init_from_scratch=True, init_seed=0)
@@ -209,8 +222,8 @@ def test_an_exl3_base_is_refused_under_grouped_gemm_bnb_lowp_accelerate_and_rand
             init_from_scratch=False,
             wraps_experts=False,
         )
-    with patch("halo.model_loading.parallel.load_rules.is_accelerate_launch", return_value=True):
-        with pytest.raises(ValueError, match="accelerate launch"):
+    with patch("halo.model_loading.parallel.load_rules.is_accelerate_fsdp_launch", return_value=True):
+        with pytest.raises(ValueError, match="Accelerate FSDP"):
             reject_unsupported_exl3_load(
                 pc, exl3, quantization_config=None, init_from_scratch=False, wraps_experts=False
             )
