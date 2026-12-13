@@ -749,8 +749,8 @@ def prefetch_assets(preset: PresetSpec, out_dir: Path, arms: list[SweepArm], dat
             ds = load_dataset(SEMANCY_DATASET, revision=SEMANCY_REVISION)
         else:
             print(f"[prefetch] Building {ULTRACHAT_DATASET}@{ULTRACHAT_REVISION[:8]} slice -> {ds_dir}", flush=True)
-            raw_train = load_dataset(ULTRACHAT_DATASET, revision=ULTRACHAT_REVISION, split="train_sft[:5000]")
-            raw_test = load_dataset(ULTRACHAT_DATASET, revision=ULTRACHAT_REVISION, split="test_sft[:1000]")
+            raw_train = load_dataset(ULTRACHAT_DATASET, revision=ULTRACHAT_REVISION, split="train_sft[:15000]")
+            raw_test = load_dataset(ULTRACHAT_DATASET, revision=ULTRACHAT_REVISION, split="test_sft[:4000]")
             train_fit = raw_train.filter(_conversation_fits_budget).select(range(ULTRACHAT_TRAIN_ROWS))
             test_fit = raw_test.filter(_conversation_fits_budget).select(range(ULTRACHAT_TEST_ROWS))
             ds = DatasetDict({"train": train_fit, "test": test_fit})
