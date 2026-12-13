@@ -590,7 +590,8 @@ PRESETS: dict[str, PresetSpec] = {
                     model_revision=rev,
                     extra_config={"use_grouped_gemm": False, "lora_target_modules": NEMOTRON_LINEAR_TARGETS},
                 )
-                for rev in ("sc_1.70bpw", "sc_2.23bpw", "sc_2.70bpw", "sc_3.23bpw", "sc_3.70bpw", "sc_4.23bpw")
+                # sc_1.70bpw quantizes language_model.backbone.embeddings (nn.Embedding, unsupported).
+                for rev in ("sc_2.23bpw", "sc_2.70bpw", "sc_3.23bpw", "sc_3.70bpw", "sc_4.23bpw")
             ),
             SweepArm(
                 name="bnb-4bit-nf4",

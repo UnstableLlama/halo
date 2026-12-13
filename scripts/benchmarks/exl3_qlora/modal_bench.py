@@ -336,12 +336,17 @@ def _execute_bitrate_sweep(
     grad_accum: int,
     arms: str,
     gpus: str,
+    remote_out_dir: str = "",
 ) -> dict[str, Any]:
     """Run ``bitrate_sweep.py all`` inside a Modal container and persist ``summary.json`` + ``eval_results.json``."""
     started = time.monotonic()
     checkout_dir, env = _prepare_remote_checkout(repo_bundle, base_commit, head_commit)
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-    remote_out = Path(VOLUME_MOUNT) / "sweeps" / gpu_label.lower() / f"{preset}-{dataset}-{stamp}"
+    remote_out = (
+        Path(remote_out_dir)
+        if remote_out_dir
+        else Path(VOLUME_MOUNT) / "sweeps" / gpu_label.lower() / f"{preset}-{dataset}-{stamp}"
+    )
     remote_out.mkdir(parents=True, exist_ok=True)
     try:
         smi = subprocess.check_output(
@@ -403,9 +408,21 @@ def sweep_b200x2(
     batch_size: int,
     grad_accum: int = 1,
     arms: str = "all",
+    remote_out_dir: str = "",
 ) -> dict[str, Any]:
     return _execute_bitrate_sweep(
-        repo_bundle, base_commit, head_commit, "B200x2", preset, dataset, steps, batch_size, grad_accum, arms, "0,1"
+        repo_bundle,
+        base_commit,
+        head_commit,
+        "B200x2",
+        preset,
+        dataset,
+        steps,
+        batch_size,
+        grad_accum,
+        arms,
+        "0,1",
+        remote_out_dir,
     )
 
 
@@ -422,9 +439,21 @@ def sweep_h200x2(
     batch_size: int,
     grad_accum: int = 1,
     arms: str = "all",
+    remote_out_dir: str = "",
 ) -> dict[str, Any]:
     return _execute_bitrate_sweep(
-        repo_bundle, base_commit, head_commit, "H200x2", preset, dataset, steps, batch_size, grad_accum, arms, "0,1"
+        repo_bundle,
+        base_commit,
+        head_commit,
+        "H200x2",
+        preset,
+        dataset,
+        steps,
+        batch_size,
+        grad_accum,
+        arms,
+        "0,1",
+        remote_out_dir,
     )
 
 
@@ -441,9 +470,21 @@ def sweep_b300(
     batch_size: int,
     grad_accum: int = 1,
     arms: str = "all",
+    remote_out_dir: str = "",
 ) -> dict[str, Any]:
     return _execute_bitrate_sweep(
-        repo_bundle, base_commit, head_commit, "B300", preset, dataset, steps, batch_size, grad_accum, arms, "0"
+        repo_bundle,
+        base_commit,
+        head_commit,
+        "B300",
+        preset,
+        dataset,
+        steps,
+        batch_size,
+        grad_accum,
+        arms,
+        "0",
+        remote_out_dir,
     )
 
 
@@ -460,9 +501,21 @@ def sweep_b300x2(
     batch_size: int,
     grad_accum: int = 1,
     arms: str = "all",
+    remote_out_dir: str = "",
 ) -> dict[str, Any]:
     return _execute_bitrate_sweep(
-        repo_bundle, base_commit, head_commit, "B300x2", preset, dataset, steps, batch_size, grad_accum, arms, "0,1"
+        repo_bundle,
+        base_commit,
+        head_commit,
+        "B300x2",
+        preset,
+        dataset,
+        steps,
+        batch_size,
+        grad_accum,
+        arms,
+        "0,1",
+        remote_out_dir,
     )
 
 
@@ -489,6 +542,7 @@ def main(
     arms: str = "all",
     points: str = "",
     timeout_s: float = 1800.0,
+    remote_out_dir: str = "",
     out_dir: str = "/mnt/two/tmp/modal_exl3_results",
 ) -> None:
     bundle_bytes, resolved_base, resolved_head = build_git_bundle(base)
@@ -586,6 +640,7 @@ def main(
                         preset_bs,
                         preset_ga,
                         arms,
+                        remote_out_dir,
                     ),
                 )
             )
