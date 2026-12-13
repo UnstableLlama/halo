@@ -48,6 +48,7 @@ import halo.model_loading.exl3_quantizer  # noqa: E402, F401 - registers quant_m
 from halo.checkpoint.tools.adapter_stream_merge import merge_adapter_streaming  # noqa: E402
 from halo.data.completion_spans import PADDED_SPAN_POLICY, build_training_labels  # noqa: E402
 from halo.data.turn_markers import resolve_eos_token_ids  # noqa: E402
+from halo.hardware import available_host_ram_bytes  # noqa: E402
 from halo.model_loading.exl3_expert_lora import register_exl3_expert_lora  # noqa: E402
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model  # noqa: E402
 
@@ -989,12 +990,41 @@ def checkpoint_weight_gib(repo_id: str, revision: str) -> float:
     return sum(p.stat().st_size for p in Path(local).glob("*.safetensors")) / 2**30
 
 
+def _stage_snapshot_to_shm(repo_id: str, revision: str | None, tag: str) -> Path | None:
+    """Copy a cached snapshot onto ``/dev/shm`` with parallel workers to avoid FUSE per-tensor RPC latency on 100k-key MoEs."""
+    shm = Path("/dev/shm")
+    if not shm.is_dir():
+        return None
+    snap = Path(snapshot_download(repo_id=repo_id, revision=revision, local_files_only=True))
+    entries = [p for p in snap.iterdir() if p.is_file()]
+    total_bytes = sum(p.stat().st_size for p in entries)
+    headroom = 280 * 2**30
+    avail_ram = available_host_ram_bytes() or 0
+    if avail_ram < total_bytes + headroom or shutil.disk_usage(shm).free < total_bytes + headroom:
+        return None
+    dest = shm / f"_halo_eval_{tag}"
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=24) as pool:
+        futs = [pool.submit(shutil.copyfile, src, dest / src.name) for src in entries]
+        for fut in futs:
+            fut.result()
+    print(
+        f"[eval] Staged {repo_id}@{revision} ({total_bytes / 2**30:.1f} GiB) -> {dest} in {time.monotonic() - t0:.1f}s",
+        flush=True,
+    )
+    return dest
+
+
 def _load_model_for_eval(
     model_id: str, *, revision: str | None = None, text_only: bool = False, **load_kwargs: Any
 ) -> torch.nn.Module:
-    hf_config = AutoConfig.from_pretrained(model_id, revision=revision)
+    rev = None if os.path.isdir(model_id) else revision
+    hf_config = AutoConfig.from_pretrained(model_id, revision=rev)
     apply_family_patches(hf_config, "sdpa")
-    return auto_load_model(model_id, revision=revision, text_only=text_only, **load_kwargs)
+    return auto_load_model(model_id, revision=rev, text_only=text_only, **load_kwargs)
 
 
 def evaluate_all_arms(
@@ -1006,142 +1036,172 @@ def evaluate_all_arms(
     eval_path = out_dir / "eval_results.json"
     results: dict[str, Any] = json.loads(eval_path.read_text()) if eval_path.exists() else {"arms": {}}
 
-    if "bf16_base_step0" not in results:
-        print("[eval] Scoring untrained dense BF16 base model...", flush=True)
-        bf16_base = _load_model_for_eval(
-            preset.base_model,
-            revision=preset.base_revision,
-            text_only=preset.text_only,
-            dtype=torch.bfloat16,
-            device_map={"": device},
-        )
-        results["bf16_base_step0"] = score_model_nll(bf16_base, batches, device)
-        del bf16_base
-        torch.cuda.empty_cache()
-        eval_path.write_text(json.dumps(results, indent=2))
-        print(f"[eval] BF16 base step 0: {results['bf16_base_step0']}", flush=True)
+    pending_arms = [
+        arm for arm in arms if not (arm.name in results["arms"] and "bf16_merged_stepN" in results["arms"][arm.name])
+    ]
+    staged_base = (
+        _stage_snapshot_to_shm(preset.base_model, preset.base_revision, "bf16_base")
+        if ("bf16_base_step0" not in results or pending_arms)
+        else None
+    )
+    base_source = str(staged_base) if staged_base is not None else preset.base_model
+    base_rev = None if staged_base is not None else preset.base_revision
 
-    verified_dense_stream_merge = False
-    for arm in arms:
-        if arm.name in results["arms"] and "bf16_merged_stepN" in results["arms"][arm.name]:
-            print(f"[eval] SKIP {arm.name} (already scored)", flush=True)
-            continue
-
-        adapter_dir = out_dir / "runs" / arm.name / "checkpoints" / f"checkpoint-{steps}"
-        if not (adapter_dir / "adapter_config.json").exists():
-            raise FileNotFoundError(f"Missing trained adapter for {arm.name} at {adapter_dir}")
-
-        print(
-            f"[eval] Scoring {arm.name} (step 0 + step {steps} native + step {steps} merged onto BF16)...", flush=True
-        )
-        arm_eval: dict[str, Any] = {
-            "disk_checkpoint_gib": checkpoint_weight_gib(arm.model_name_or_path, arm.model_revision),
-        }
-
-        # 1. Native base (step 0) + trained adapter over native base (step N).
-        if arm.family == "exl3":
-            q_base = _load_model_for_eval(
-                arm.model_name_or_path,
-                revision=arm.model_revision,
-                text_only=preset.text_only,
-                dtype=torch.bfloat16,
-                device_map={"": device},
-            )
-            torch.cuda.synchronize(device)
-            arm_eval["loaded_model_allocated_gib"] = torch.cuda.memory_allocated(device) / 2**30
-            arm_eval["native_step0"] = score_model_nll(q_base, batches, device)
-            lora_cfg = LoraConfig.from_pretrained(str(adapter_dir))
-            register_exl3_expert_lora(q_base, lora_cfg)
-            q_peft = PeftModel.from_pretrained(q_base, str(adapter_dir), config=lora_cfg)
-            arm_eval["native_stepN"] = score_model_nll(q_peft, batches, device)
-            del q_peft, q_base
-            torch.cuda.empty_cache()
-        elif arm.family in ("bnb4", "bnb8"):
-            q_cfg = (
-                BitsAndBytesConfig(
-                    load_in_4bit=True,
-                    bnb_4bit_quant_type="nf4",
-                    bnb_4bit_use_double_quant=True,
-                    bnb_4bit_compute_dtype=torch.bfloat16,
-                )
-                if arm.family == "bnb4"
-                else BitsAndBytesConfig(load_in_8bit=True)
-            )
-            q_base = _load_model_for_eval(
-                preset.base_model,
-                revision=preset.base_revision,
-                text_only=preset.text_only,
-                quantization_config=q_cfg,
-                dtype=torch.bfloat16,
-                device_map={"": device},
-            )
-            torch.cuda.synchronize(device)
-            arm_eval["loaded_model_allocated_gib"] = torch.cuda.memory_allocated(device) / 2**30
-            arm_eval["native_step0"] = score_model_nll(q_base, batches, device)
-            q_peft = PeftModel.from_pretrained(q_base, str(adapter_dir))
-            arm_eval["native_stepN"] = score_model_nll(q_peft, batches, device)
-            del q_peft, q_base
-            torch.cuda.empty_cache()
-        else:
-            arm_eval["loaded_model_allocated_gib"] = arm_eval["disk_checkpoint_gib"]
-            arm_eval["native_step0"] = results["bf16_base_step0"]
-
-        # 2. Post-merge onto dense BF16 base checkpoint.
-        # MoE EXL3 adapters hold stacked 3-D expert factors that require streaming merge; 2-D LoRA and PEFT
-        # target_parameters adapters apply directly onto the BF16 base via PeftModel (exercising streaming merge once
-        # on dense too).
-        needs_streaming_merge = (preset.is_moe and arm.family == "exl3") or (
-            not preset.is_moe and not preset.text_only and arm.family == "exl3" and not verified_dense_stream_merge
-        )
-        if needs_streaming_merge:
-            local_tmp = Path("/tmp")
-            merge_parent = local_tmp if shutil.disk_usage(local_tmp).free / 2**30 >= 260.0 else out_dir
-            temp_merged = merge_parent / "_tmp_merged_bf16"
-            if temp_merged.exists():
-                shutil.rmtree(temp_merged)
-            merge_adapter_streaming(
-                str(adapter_dir),
-                str(temp_merged),
-                base_model=preset.base_model,
-                base_revision=preset.base_revision,
-                verbose=False,
-            )
-            bf16_merged = _load_model_for_eval(
-                str(temp_merged), text_only=preset.text_only, dtype=torch.bfloat16, device_map={"": device}
-            )
-            scored_merged = score_model_nll(bf16_merged, batches, device)
-            arm_eval["bf16_merged_stepN"] = scored_merged
-            if arm.family == "bf16":
-                arm_eval["native_stepN"] = scored_merged
-            del bf16_merged
-            torch.cuda.empty_cache()
-            shutil.rmtree(temp_merged, ignore_errors=True)
-            verified_dense_stream_merge = True
-        else:
+    try:
+        if "bf16_base_step0" not in results:
+            print("[eval] Scoring untrained dense BF16 base model...", flush=True)
             bf16_base = _load_model_for_eval(
-                preset.base_model,
-                revision=preset.base_revision,
+                base_source,
+                revision=base_rev,
                 text_only=preset.text_only,
                 dtype=torch.bfloat16,
                 device_map={"": device},
             )
-            bf16_peft = PeftModel.from_pretrained(bf16_base, str(adapter_dir))
-            scored_merged = score_model_nll(bf16_peft, batches, device)
-            arm_eval["bf16_merged_stepN"] = scored_merged
-            if arm.family == "bf16":
-                arm_eval["native_stepN"] = scored_merged
-            del bf16_peft, bf16_base
+            results["bf16_base_step0"] = score_model_nll(bf16_base, batches, device)
+            del bf16_base
             torch.cuda.empty_cache()
+            eval_path.write_text(json.dumps(results, indent=2))
+            print(f"[eval] BF16 base step 0: {results['bf16_base_step0']}", flush=True)
 
-        results["arms"][arm.name] = arm_eval
-        eval_path.write_text(json.dumps(results, indent=2))
-        print(
-            f"[eval] DONE {arm.name}: loaded={arm_eval['loaded_model_allocated_gib']:.2f} GiB | "
-            f"native_loss {arm_eval['native_step0']['eval_loss']:.4f} -> {arm_eval['native_stepN']['eval_loss']:.4f} | "
-            f"bf16_merged_loss {arm_eval['bf16_merged_stepN']['eval_loss']:.4f} "
-            f"(acc {arm_eval['bf16_merged_stepN']['eval_token_acc']:.2%})",
-            flush=True,
-        )
+        verified_dense_stream_merge = False
+        for arm in arms:
+            if arm.name in results["arms"] and "bf16_merged_stepN" in results["arms"][arm.name]:
+                print(f"[eval] SKIP {arm.name} (already scored)", flush=True)
+                continue
+
+            adapter_dir = out_dir / "runs" / arm.name / "checkpoints" / f"checkpoint-{steps}"
+            if not (adapter_dir / "adapter_config.json").exists():
+                raise FileNotFoundError(f"Missing trained adapter for {arm.name} at {adapter_dir}")
+
+            print(
+                f"[eval] Scoring {arm.name} (step 0 + step {steps} native + step {steps} merged onto BF16)...",
+                flush=True,
+            )
+            arm_eval: dict[str, Any] = {
+                "disk_checkpoint_gib": checkpoint_weight_gib(arm.model_name_or_path, arm.model_revision),
+            }
+
+            # 1. Native base (step 0) + trained adapter over native base (step N).
+            if arm.family == "exl3":
+                staged_exl3 = _stage_snapshot_to_shm(arm.model_name_or_path, arm.model_revision, "exl3_arm")
+                try:
+                    exl3_source = str(staged_exl3) if staged_exl3 is not None else arm.model_name_or_path
+                    exl3_rev = None if staged_exl3 is not None else arm.model_revision
+                    q_base = _load_model_for_eval(
+                        exl3_source,
+                        revision=exl3_rev,
+                        text_only=preset.text_only,
+                        dtype=torch.bfloat16,
+                        device_map={"": device},
+                    )
+                    torch.cuda.synchronize(device)
+                    arm_eval["loaded_model_allocated_gib"] = torch.cuda.memory_allocated(device) / 2**30
+                    arm_eval["native_step0"] = score_model_nll(q_base, batches, device)
+                    lora_cfg = LoraConfig.from_pretrained(str(adapter_dir))
+                    register_exl3_expert_lora(q_base, lora_cfg)
+                    q_peft = PeftModel.from_pretrained(q_base, str(adapter_dir), config=lora_cfg)
+                    arm_eval["native_stepN"] = score_model_nll(q_peft, batches, device)
+                    del q_peft, q_base
+                    torch.cuda.empty_cache()
+                finally:
+                    if staged_exl3 is not None:
+                        shutil.rmtree(staged_exl3, ignore_errors=True)
+            elif arm.family in ("bnb4", "bnb8"):
+                q_cfg = (
+                    BitsAndBytesConfig(
+                        load_in_4bit=True,
+                        bnb_4bit_quant_type="nf4",
+                        bnb_4bit_use_double_quant=True,
+                        bnb_4bit_compute_dtype=torch.bfloat16,
+                    )
+                    if arm.family == "bnb4"
+                    else BitsAndBytesConfig(load_in_8bit=True)
+                )
+                q_base = _load_model_for_eval(
+                    base_source,
+                    revision=base_rev,
+                    text_only=preset.text_only,
+                    quantization_config=q_cfg,
+                    dtype=torch.bfloat16,
+                    device_map={"": device},
+                )
+                torch.cuda.synchronize(device)
+                arm_eval["loaded_model_allocated_gib"] = torch.cuda.memory_allocated(device) / 2**30
+                arm_eval["native_step0"] = score_model_nll(q_base, batches, device)
+                q_peft = PeftModel.from_pretrained(q_base, str(adapter_dir))
+                arm_eval["native_stepN"] = score_model_nll(q_peft, batches, device)
+                del q_peft, q_base
+                torch.cuda.empty_cache()
+            else:
+                arm_eval["loaded_model_allocated_gib"] = arm_eval["disk_checkpoint_gib"]
+                arm_eval["native_step0"] = results["bf16_base_step0"]
+
+            # 2. Post-merge onto dense BF16 base checkpoint.
+            # MoE EXL3 adapters hold stacked 3-D expert factors that require streaming merge; 2-D LoRA and PEFT
+            # target_parameters adapters apply directly onto the BF16 base via PeftModel (exercising streaming merge once
+            # on dense too).
+            needs_streaming_merge = (preset.is_moe and arm.family == "exl3") or (
+                not preset.is_moe and not preset.text_only and arm.family == "exl3" and not verified_dense_stream_merge
+            )
+            if needs_streaming_merge:
+                shm_tmp = Path("/dev/shm")
+                local_tmp = Path("/tmp")
+                avail_ram = available_host_ram_bytes() or 0
+                if shm_tmp.is_dir() and avail_ram >= 520 * 2**30 and shutil.disk_usage(shm_tmp).free >= 260 * 2**30:
+                    merge_parent = shm_tmp
+                elif shutil.disk_usage(local_tmp).free / 2**30 >= 260.0:
+                    merge_parent = local_tmp
+                else:
+                    merge_parent = out_dir
+                temp_merged = merge_parent / "_tmp_merged_bf16"
+                if temp_merged.exists():
+                    shutil.rmtree(temp_merged)
+                merge_adapter_streaming(
+                    str(adapter_dir),
+                    str(temp_merged),
+                    base_model=base_source,
+                    base_revision=base_rev,
+                    verbose=False,
+                )
+                bf16_merged = _load_model_for_eval(
+                    str(temp_merged), text_only=preset.text_only, dtype=torch.bfloat16, device_map={"": device}
+                )
+                scored_merged = score_model_nll(bf16_merged, batches, device)
+                arm_eval["bf16_merged_stepN"] = scored_merged
+                if arm.family == "bf16":
+                    arm_eval["native_stepN"] = scored_merged
+                del bf16_merged
+                torch.cuda.empty_cache()
+                shutil.rmtree(temp_merged, ignore_errors=True)
+                verified_dense_stream_merge = True
+            else:
+                bf16_base = _load_model_for_eval(
+                    base_source,
+                    revision=base_rev,
+                    text_only=preset.text_only,
+                    dtype=torch.bfloat16,
+                    device_map={"": device},
+                )
+                bf16_peft = PeftModel.from_pretrained(bf16_base, str(adapter_dir))
+                scored_merged = score_model_nll(bf16_peft, batches, device)
+                arm_eval["bf16_merged_stepN"] = scored_merged
+                if arm.family == "bf16":
+                    arm_eval["native_stepN"] = scored_merged
+                del bf16_peft, bf16_base
+                torch.cuda.empty_cache()
+
+            results["arms"][arm.name] = arm_eval
+            eval_path.write_text(json.dumps(results, indent=2))
+            print(
+                f"[eval] DONE {arm.name}: loaded={arm_eval['loaded_model_allocated_gib']:.2f} GiB | "
+                f"native_loss {arm_eval['native_step0']['eval_loss']:.4f} -> {arm_eval['native_stepN']['eval_loss']:.4f} | "
+                f"bf16_merged_loss {arm_eval['bf16_merged_stepN']['eval_loss']:.4f} "
+                f"(acc {arm_eval['bf16_merged_stepN']['eval_token_acc']:.2%})",
+                flush=True,
+            )
+    finally:
+        if staged_base is not None:
+            shutil.rmtree(staged_base, ignore_errors=True)
     return results
 
 
