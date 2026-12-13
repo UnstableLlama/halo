@@ -1,4 +1,4 @@
-"""100-step multi-bitrate QLoRA sweep (MoE and Dense) over Semancy v1.
+"""100-step multi-bitrate QLoRA sweep (MoE and Dense) over UltraChat 200K or Semancy v1.
 
 Compares EXL3 across continuous fractional bitrates (2.0–8.0 bpw) against BitsAndBytes 4-bit NF4, BitsAndBytes 8-bit,
 and unquantized BF16 LoRA using stock ``scripts/benchmarks/reference/recording.py`` + ``scripts/training/sft.py``,
@@ -6,12 +6,14 @@ followed by held-out test-split evaluation on both the quantized model and the a
 base checkpoint.
 
 Presets:
-    lfm2-moe    LiquidAI/LFM2.5-8B-A1B (8.3B MoE, 32 experts) vs turboderp/LFM2.5-8B-A1B-exl3
-    qwen3-dense Qwen/Qwen3-8B (8.2B dense) vs turboderp/Qwen3-8B-exl3
+    gemma4-26b-moe       google/gemma-4-26B-A4B-it (26B MoE, 128 experts) vs turboderp/gemma-4-26B-A4B-it-exl3
+    ministral3-14b-dense mistralai/Ministral-3-14B-Instruct-2512-BF16 (14B dense) vs turboderp/Ministral-3-14B-Instruct-2512-exl3
+    lfm2-moe             LiquidAI/LFM2.5-8B-A1B (8.3B MoE, 32 experts) vs turboderp/LFM2.5-8B-A1B-exl3
+    qwen3-dense          Qwen/Qwen3-8B (8.2B dense) vs turboderp/Qwen3-8B-exl3
 
 Usage:
-    python scripts/benchmarks/exl3_qlora/bitrate_sweep.py all --preset lfm2-moe --out /mnt/two/tmp/exl3_semancy_sweep
-    python scripts/benchmarks/exl3_qlora/bitrate_sweep.py all --preset qwen3-dense --out /mnt/two/tmp/exl3_semancy_qwen3_dense
+    python scripts/benchmarks/exl3_qlora/bitrate_sweep.py all --preset gemma4-26b-moe --dataset ultrachat --out /mnt/halo/sweep_gemma4
+    python scripts/benchmarks/exl3_qlora/bitrate_sweep.py all --preset ministral3-14b-dense --dataset ultrachat --out /mnt/halo/sweep_ministral14b
 """
 
 from __future__ import annotations
@@ -33,10 +35,10 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 import yaml
-from datasets import load_dataset, load_from_disk
+from datasets import DatasetDict, load_dataset, load_from_disk
 from huggingface_hub import snapshot_download
 from peft import LoraConfig, PeftModel
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+from transformers import AutoConfig, AutoTokenizer, BitsAndBytesConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
@@ -47,9 +49,17 @@ from halo.checkpoint.tools.adapter_stream_merge import merge_adapter_streaming  
 from halo.data.completion_spans import PADDED_SPAN_POLICY, build_training_labels  # noqa: E402
 from halo.data.turn_markers import resolve_eos_token_ids  # noqa: E402
 from halo.model_loading.exl3_expert_lora import register_exl3_expert_lora  # noqa: E402
+from halo.model_loading.model_preparation import resolve_auto_model_class  # noqa: E402
+
+ULTRACHAT_DATASET = "HuggingFaceH4/ultrachat_200k"
+ULTRACHAT_REVISION = "8049631c405ae6576f93f445c6b8166f76f5505a"
+ULTRACHAT_TRAIN_ROWS = 1000
+ULTRACHAT_TEST_ROWS = 128
+ULTRACHAT_MAX_CHARS = 3000
 
 SEMANCY_DATASET = "UnstableLlama/semancy"
 SEMANCY_REVISION = "35b5d1aebba1582f3446fe390e4172a8b5723bfa"
+DATASET_CHOICES = ("ultrachat", "semancy")
 
 DEFAULT_STEPS = 100
 DEFAULT_BATCH_SIZE = 4
@@ -63,6 +73,11 @@ MIN_FREE_GIB = 20.0
 LFM2_LINEAR_TARGETS = ["q_proj", "k_proj", "v_proj", "out_proj", "in_proj", "w1", "w2", "w3"]
 LFM2_EP_EXPERT_TARGETS = ["gate_up_proj", "down_proj"]
 QWEN3_DENSE_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+GEMMA4_LINEAR_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+GEMMA4_EP_EXPERT_TARGETS = ["gate_up_proj", "down_proj"]
+MINISTRAL3_TEXT_REGEX = (
+    r".*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
+)
 
 
 @dataclass(frozen=True)
@@ -89,8 +104,10 @@ class PresetSpec:
     is_moe: bool
     assistant_template: str
     pad_token: str
-    eos_token: str
+    eos_token: str | None
     arms: tuple[SweepArm, ...]
+    lora_r: int = DEFAULT_LORA_R
+    lora_alpha: int = DEFAULT_LORA_ALPHA
     chat_template: str | None = None
     extra_sft_config: dict[str, Any] = field(default_factory=dict)
 
@@ -102,6 +119,14 @@ LFM2_EXL3_MODEL = "turboderp/LFM2.5-8B-A1B-exl3"
 QWEN3_BASE_MODEL = "Qwen/Qwen3-8B"
 QWEN3_BASE_REVISION = "b968826d9c46dd6066d109eabc6255188de91218"
 QWEN3_EXL3_MODEL = "turboderp/Qwen3-8B-exl3"
+
+GEMMA4_BASE_MODEL = "google/gemma-4-26B-A4B-it"
+GEMMA4_BASE_REVISION = "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
+GEMMA4_EXL3_MODEL = "turboderp/gemma-4-26B-A4B-it-exl3"
+
+MINISTRAL3_14B_BASE_MODEL = "mistralai/Ministral-3-14B-Instruct-2512-BF16"
+MINISTRAL3_14B_BASE_REVISION = "e4cc03482199411cf0051723b3303e2c6a93c8b6"
+MINISTRAL3_14B_EXL3_MODEL = "turboderp/Ministral-3-14B-Instruct-2512-exl3"
 
 PRESETS: dict[str, PresetSpec] = {
     "lfm2-moe": PresetSpec(
@@ -320,6 +345,134 @@ PRESETS: dict[str, PresetSpec] = {
             ),
         ),
     ),
+    "gemma4-26b-moe": PresetSpec(
+        name="gemma4-26b-moe",
+        base_model=GEMMA4_BASE_MODEL,
+        base_revision=GEMMA4_BASE_REVISION,
+        exl3_model=GEMMA4_EXL3_MODEL,
+        is_moe=True,
+        assistant_template="<|turn>model\n",
+        pad_token="<pad>",
+        eos_token=None,
+        lora_r=8,
+        lora_alpha=16,
+        chat_template="jinja-templates/gemma4/gemma4-chat.jinja",
+        extra_sft_config={"moe_balancing": "none"},
+        arms=(
+            *(
+                SweepArm(
+                    name=f"exl3-{rev}",
+                    family="exl3",
+                    bpw=float(rev.removesuffix("bpw")),
+                    model_name_or_path=GEMMA4_EXL3_MODEL,
+                    model_revision=rev,
+                    extra_config={"use_grouped_gemm": False, "lora_target_modules": GEMMA4_LINEAR_TARGETS},
+                )
+                for rev in ("2.10bpw", "2.54bpw", "3.10bpw", "3.54bpw", "4.10bpw", "5.10bpw", "6.10bpw")
+            ),
+            SweepArm(
+                name="bnb-4bit-nf4",
+                family="bnb4",
+                bpw=4.50,
+                model_name_or_path=GEMMA4_BASE_MODEL,
+                model_revision=GEMMA4_BASE_REVISION,
+                prefers_high_free_vram=True,
+                extra_config={
+                    "load_in_4bit": True,
+                    "use_bnb_nested_quant": True,
+                    "bnb_4bit_quant_type": "nf4",
+                    "use_grouped_gemm": False,
+                    "lora_target_modules": GEMMA4_LINEAR_TARGETS,
+                    "lora_target_parameters": GEMMA4_EP_EXPERT_TARGETS,
+                },
+            ),
+            SweepArm(
+                name="bnb-8bit",
+                family="bnb8",
+                bpw=8.50,
+                model_name_or_path=GEMMA4_BASE_MODEL,
+                model_revision=GEMMA4_BASE_REVISION,
+                prefers_high_free_vram=True,
+                extra_config={
+                    "load_in_8bit": True,
+                    "use_grouped_gemm": False,
+                    "lora_target_modules": GEMMA4_LINEAR_TARGETS,
+                    "lora_target_parameters": GEMMA4_EP_EXPERT_TARGETS,
+                },
+            ),
+            SweepArm(
+                name="bf16-lora",
+                family="bf16",
+                bpw=16.00,
+                model_name_or_path=GEMMA4_BASE_MODEL,
+                model_revision=GEMMA4_BASE_REVISION,
+                prefers_high_free_vram=True,
+                extra_config={
+                    "use_grouped_gemm": True,
+                    "lora_target_modules": [*GEMMA4_LINEAR_TARGETS, *GEMMA4_EP_EXPERT_TARGETS],
+                },
+            ),
+        ),
+    ),
+    "ministral3-14b-dense": PresetSpec(
+        name="ministral3-14b-dense",
+        base_model=MINISTRAL3_14B_BASE_MODEL,
+        base_revision=MINISTRAL3_14B_BASE_REVISION,
+        exl3_model=MINISTRAL3_14B_EXL3_MODEL,
+        is_moe=False,
+        assistant_template="[/INST]",
+        pad_token="<pad>",
+        eos_token="</s>",
+        chat_template="jinja-templates/mistral4/mistral4-multiturn.jinja",
+        arms=(
+            *(
+                SweepArm(
+                    name=f"exl3-{rev}",
+                    family="exl3",
+                    bpw=float(rev.removesuffix("bpw")),
+                    model_name_or_path=MINISTRAL3_14B_EXL3_MODEL,
+                    model_revision=rev,
+                    extra_config={"lora_target_modules": MINISTRAL3_TEXT_REGEX},
+                )
+                for rev in ("2.00bpw", "2.50bpw", "3.00bpw", "3.50bpw", "4.00bpw", "5.00bpw", "6.00bpw", "8.00bpw")
+            ),
+            SweepArm(
+                name="bnb-4bit-nf4",
+                family="bnb4",
+                bpw=4.50,
+                model_name_or_path=MINISTRAL3_14B_BASE_MODEL,
+                model_revision=MINISTRAL3_14B_BASE_REVISION,
+                prefers_high_free_vram=True,
+                extra_config={
+                    "load_in_4bit": True,
+                    "use_bnb_nested_quant": True,
+                    "bnb_4bit_quant_type": "nf4",
+                    "lora_target_modules": MINISTRAL3_TEXT_REGEX,
+                },
+            ),
+            SweepArm(
+                name="bnb-8bit",
+                family="bnb8",
+                bpw=8.50,
+                model_name_or_path=MINISTRAL3_14B_BASE_MODEL,
+                model_revision=MINISTRAL3_14B_BASE_REVISION,
+                prefers_high_free_vram=True,
+                extra_config={
+                    "load_in_8bit": True,
+                    "lora_target_modules": MINISTRAL3_TEXT_REGEX,
+                },
+            ),
+            SweepArm(
+                name="bf16-lora",
+                family="bf16",
+                bpw=16.00,
+                model_name_or_path=MINISTRAL3_14B_BASE_MODEL,
+                model_revision=MINISTRAL3_14B_BASE_REVISION,
+                prefers_high_free_vram=True,
+                extra_config={"lora_target_modules": MINISTRAL3_TEXT_REGEX},
+            ),
+        ),
+    ),
 }
 
 
@@ -343,23 +496,42 @@ def select_arms(preset: PresetSpec, selected: str | None) -> list[SweepArm]:
     return [arm_by_name[name] for name in names]
 
 
-def dataset_disk_dir(out_dir: Path) -> Path:
-    return out_dir / "semancy_v1_disk"
+def dataset_disk_dir(out_dir: Path, dataset_name: str = "ultrachat") -> Path:
+    return out_dir / ("semancy_v1_disk" if dataset_name == "semancy" else "ultrachat_200k_disk")
+
+
+def dataset_provenance(dataset_name: str) -> str:
+    if dataset_name == "semancy":
+        return f"{SEMANCY_DATASET}@{SEMANCY_REVISION}"
+    return (
+        f"{ULTRACHAT_DATASET}@{ULTRACHAT_REVISION}"
+        f"[train_sft:{ULTRACHAT_TRAIN_ROWS},test_sft:{ULTRACHAT_TEST_ROWS},<={ULTRACHAT_MAX_CHARS}chars]"
+    )
+
+
+def _conversation_fits_budget(row: dict[str, Any], max_chars: int = ULTRACHAT_MAX_CHARS) -> bool:
+    messages = row.get("messages") or []
+    return bool(messages) and sum(len(m.get("content") or "") for m in messages) <= max_chars
 
 
 def build_sft_config(
-    preset: PresetSpec, arm: SweepArm, out_dir: Path, steps: int, batch_size: int, grad_accum: int = 1
+    preset: PresetSpec,
+    arm: SweepArm,
+    out_dir: Path,
+    steps: int,
+    batch_size: int,
+    grad_accum: int = 1,
+    dataset_name: str = "ultrachat",
 ) -> dict[str, Any]:
     """Build a stock ``scripts/training/sft.py`` YAML config for ``arm``."""
     arm_dir = out_dir / "runs" / arm.name
     cfg: dict[str, Any] = {
         "model_name_or_path": arm.model_name_or_path,
         "model_revision": arm.model_revision,
-        "dataset": [str(dataset_disk_dir(out_dir))],
+        "dataset": [str(dataset_disk_dir(out_dir, dataset_name))],
         "conversation_field": "messages",
         "assistant_message_template": preset.assistant_template,
         "pad_token": preset.pad_token,
-        "eos_token": preset.eos_token,
         "train_on_completions_only": True,
         "packing": False,
         "max_length": DEFAULT_MAX_LENGTH,
@@ -389,10 +561,12 @@ def build_sft_config(
         "remove_unused_columns": False,
         "dataloader_num_workers": 2,
         "use_peft": True,
-        "lora_r": DEFAULT_LORA_R,
-        "lora_alpha": DEFAULT_LORA_ALPHA,
+        "lora_r": preset.lora_r,
+        "lora_alpha": preset.lora_alpha,
         "lora_dropout": 0.0,
     }
+    if preset.eos_token is not None:
+        cfg["eos_token"] = preset.eos_token
     if preset.chat_template is not None:
         cfg["chat_template"] = preset.chat_template
         cfg["force_chat_template"] = True
@@ -401,19 +575,27 @@ def build_sft_config(
     return cfg
 
 
-def prefetch_assets(preset: PresetSpec, out_dir: Path, arms: list[SweepArm]) -> None:
+def prefetch_assets(preset: PresetSpec, out_dir: Path, arms: list[SweepArm], dataset_name: str = "ultrachat") -> None:
     """Download dataset and all unique model snapshots before GPU timing starts."""
     free_gib = require_disk_headroom(out_dir, min_free_gib=45.0)
     print(f"[prefetch] {out_dir} free space: {free_gib:.1f} GiB", flush=True)
 
-    ds_dir = dataset_disk_dir(out_dir)
+    ds_dir = dataset_disk_dir(out_dir, dataset_name)
     if not ds_dir.exists():
-        print(f"[prefetch] Saving {SEMANCY_DATASET}@{SEMANCY_REVISION[:8]} -> {ds_dir}", flush=True)
-        ds = load_dataset(SEMANCY_DATASET, revision=SEMANCY_REVISION)
+        if dataset_name == "semancy":
+            print(f"[prefetch] Saving {SEMANCY_DATASET}@{SEMANCY_REVISION[:8]} -> {ds_dir}", flush=True)
+            ds = load_dataset(SEMANCY_DATASET, revision=SEMANCY_REVISION)
+        else:
+            print(f"[prefetch] Building {ULTRACHAT_DATASET}@{ULTRACHAT_REVISION[:8]} slice -> {ds_dir}", flush=True)
+            raw_train = load_dataset(ULTRACHAT_DATASET, revision=ULTRACHAT_REVISION, split="train_sft[:5000]")
+            raw_test = load_dataset(ULTRACHAT_DATASET, revision=ULTRACHAT_REVISION, split="test_sft[:1000]")
+            train_fit = raw_train.filter(_conversation_fits_budget).select(range(ULTRACHAT_TRAIN_ROWS))
+            test_fit = raw_test.filter(_conversation_fits_budget).select(range(ULTRACHAT_TEST_ROWS))
+            ds = DatasetDict({"train": train_fit, "test": test_fit})
         ds.save_to_disk(str(ds_dir))
     else:
         ds = load_from_disk(str(ds_dir))
-    print(f"[prefetch] Semancy splits: train={len(ds['train'])}, test={len(ds['test'])}", flush=True)
+    print(f"[prefetch] {dataset_name} splits: train={len(ds['train'])}, test={len(ds['test'])}", flush=True)
 
     seen: set[tuple[str, str]] = {(preset.base_model, preset.base_revision)}
     for arm in arms:
@@ -430,7 +612,14 @@ def prefetch_assets(preset: PresetSpec, out_dir: Path, arms: list[SweepArm]) -> 
 
 
 def run_one_arm(
-    preset: PresetSpec, arm: SweepArm, gpu_id: str, out_dir: Path, steps: int, batch_size: int, grad_accum: int
+    preset: PresetSpec,
+    arm: SweepArm,
+    gpu_id: str,
+    out_dir: Path,
+    steps: int,
+    batch_size: int,
+    grad_accum: int,
+    dataset_name: str = "ultrachat",
 ) -> dict[str, Any]:
     """Run ``recording.py scripts/training/sft.py`` for a single arm on ``gpu_id``."""
     arm_dir = out_dir / "runs" / arm.name
@@ -443,7 +632,9 @@ def run_one_arm(
             print(f"[run] SKIP {arm.name} (already completed {steps} steps)", flush=True)
             return rec
 
-    cfg = build_sft_config(preset, arm, out_dir, steps=steps, batch_size=batch_size, grad_accum=grad_accum)
+    cfg = build_sft_config(
+        preset, arm, out_dir, steps=steps, batch_size=batch_size, grad_accum=grad_accum, dataset_name=dataset_name
+    )
     cfg_path = arm_dir / "config.yaml"
     cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False))
     log_path = arm_dir / "train.log"
@@ -492,11 +683,21 @@ def run_parallel_arms(
     steps: int,
     batch_size: int,
     grad_accum: int,
+    dataset_name: str = "ultrachat",
 ) -> None:
     """Schedule arms across the provided GPUs, keeping full-BF16/BnB loads on the clean secondary GPU when paired."""
     if len(gpus) == 1:
         for arm in arms:
-            run_one_arm(preset, arm, gpus[0], out_dir, steps=steps, batch_size=batch_size, grad_accum=grad_accum)
+            run_one_arm(
+                preset,
+                arm,
+                gpus[0],
+                out_dir,
+                steps=steps,
+                batch_size=batch_size,
+                grad_accum=grad_accum,
+                dataset_name=dataset_name,
+            )
         return
 
     primary_gpu, high_vram_gpu = gpus[0], gpus[-1]
@@ -514,7 +715,16 @@ def run_parallel_arms(
                     arm = other_queue.pop(0)
             if arm is None:
                 return
-            run_one_arm(preset, arm, gpu_id, out_dir, steps=steps, batch_size=batch_size, grad_accum=grad_accum)
+            run_one_arm(
+                preset,
+                arm,
+                gpu_id,
+                out_dir,
+                steps=steps,
+                batch_size=batch_size,
+                grad_accum=grad_accum,
+                dataset_name=dataset_name,
+            )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [
@@ -525,12 +735,15 @@ def run_parallel_arms(
             fut.result()
 
 
-def build_eval_batches(preset: PresetSpec, out_dir: Path, batch_size: int = 4) -> list[dict[str, torch.Tensor]]:
-    """Tokenize and completion-mask all 116 Semancy test rows identically to ``scripts/training/sft.py``."""
-    ds = load_from_disk(str(dataset_disk_dir(out_dir)))["test"]
+def build_eval_batches(
+    preset: PresetSpec, out_dir: Path, batch_size: int = 4, dataset_name: str = "ultrachat"
+) -> list[dict[str, torch.Tensor]]:
+    """Tokenize and completion-mask all held-out test rows identically to ``scripts/training/sft.py``."""
+    ds = load_from_disk(str(dataset_disk_dir(out_dir, dataset_name)))["test"]
     tokenizer = AutoTokenizer.from_pretrained(preset.base_model, revision=preset.base_revision)
     tokenizer.pad_token = preset.pad_token
-    tokenizer.eos_token = preset.eos_token
+    if preset.eos_token is not None:
+        tokenizer.eos_token = preset.eos_token
     if preset.chat_template is not None:
         tokenizer.chat_template = (REPO_ROOT / preset.chat_template).read_text()
     hf_config = AutoConfig.from_pretrained(preset.base_model, revision=preset.base_revision)
@@ -611,18 +824,24 @@ def checkpoint_weight_gib(repo_id: str, revision: str) -> float:
     return sum(p.stat().st_size for p in Path(local).glob("*.safetensors")) / 2**30
 
 
+def _load_model_for_eval(model_id: str, *, revision: str | None = None, **load_kwargs: Any) -> torch.nn.Module:
+    hf_config = AutoConfig.from_pretrained(model_id, revision=revision)
+    model_cls = resolve_auto_model_class(hf_config)
+    return model_cls.from_pretrained(model_id, revision=revision, **load_kwargs)
+
+
 def evaluate_all_arms(
-    preset: PresetSpec, out_dir: Path, arms: list[SweepArm], gpu_id: str, steps: int
+    preset: PresetSpec, out_dir: Path, arms: list[SweepArm], gpu_id: str, steps: int, dataset_name: str = "ultrachat"
 ) -> dict[str, Any]:
     """Score every arm at step 0, step N (on its quantized base), and step N merged onto dense BF16."""
     device = torch.device(f"cuda:{gpu_id}")
-    batches = build_eval_batches(preset, out_dir)
+    batches = build_eval_batches(preset, out_dir, dataset_name=dataset_name)
     eval_path = out_dir / "eval_results.json"
     results: dict[str, Any] = json.loads(eval_path.read_text()) if eval_path.exists() else {"arms": {}}
 
     if "bf16_base_step0" not in results:
         print("[eval] Scoring untrained dense BF16 base model...", flush=True)
-        bf16_base = AutoModelForCausalLM.from_pretrained(
+        bf16_base = _load_model_for_eval(
             preset.base_model, revision=preset.base_revision, dtype=torch.bfloat16, device_map={"": device}
         )
         results["bf16_base_step0"] = score_model_nll(bf16_base, batches, device)
@@ -650,7 +869,7 @@ def evaluate_all_arms(
 
         # 1. Native base (step 0) + trained adapter over native base (step N).
         if arm.family == "exl3":
-            q_base = AutoModelForCausalLM.from_pretrained(
+            q_base = _load_model_for_eval(
                 arm.model_name_or_path,
                 revision=arm.model_revision,
                 dtype=torch.bfloat16,
@@ -676,7 +895,7 @@ def evaluate_all_arms(
                 if arm.family == "bnb4"
                 else BitsAndBytesConfig(load_in_8bit=True)
             )
-            q_base = AutoModelForCausalLM.from_pretrained(
+            q_base = _load_model_for_eval(
                 preset.base_model,
                 revision=preset.base_revision,
                 quantization_config=q_cfg,
@@ -711,9 +930,7 @@ def evaluate_all_arms(
                 base_revision=preset.base_revision,
                 verbose=False,
             )
-            bf16_merged = AutoModelForCausalLM.from_pretrained(
-                str(temp_merged), dtype=torch.bfloat16, device_map={"": device}
-            )
+            bf16_merged = _load_model_for_eval(str(temp_merged), dtype=torch.bfloat16, device_map={"": device})
             scored_merged = score_model_nll(bf16_merged, batches, device)
             arm_eval["bf16_merged_stepN"] = scored_merged
             if arm.family == "bf16":
@@ -723,7 +940,7 @@ def evaluate_all_arms(
             shutil.rmtree(temp_merged, ignore_errors=True)
             verified_dense_stream_merge = True
         else:
-            bf16_base = AutoModelForCausalLM.from_pretrained(
+            bf16_base = _load_model_for_eval(
                 preset.base_model, revision=preset.base_revision, dtype=torch.bfloat16, device_map={"": device}
             )
             bf16_peft = PeftModel.from_pretrained(bf16_base, str(adapter_dir))
@@ -746,7 +963,7 @@ def evaluate_all_arms(
     return results
 
 
-def print_report(preset: PresetSpec, out_dir: Path, arms: list[SweepArm]) -> None:
+def print_report(preset: PresetSpec, out_dir: Path, arms: list[SweepArm], dataset_name: str = "ultrachat") -> None:
     """Join ``recording.json`` and ``eval_results.json`` into a single summary table and JSON artifact."""
     eval_path = out_dir / "eval_results.json"
     eval_data = json.loads(eval_path.read_text()) if eval_path.exists() else {"arms": {}}
@@ -791,14 +1008,14 @@ def print_report(preset: PresetSpec, out_dir: Path, arms: list[SweepArm]) -> Non
         "preset": preset.name,
         "model": preset.base_model,
         "exl3_repo": preset.exl3_model,
-        "dataset": f"{SEMANCY_DATASET}@{SEMANCY_REVISION}",
+        "dataset": dataset_provenance(dataset_name),
         "bf16_base_eval_step0": eval_data.get("bf16_base_step0"),
         "rows": summary_rows,
     }
     (out_dir / "summary.json").write_text(json.dumps(summary_out, indent=2))
 
     if bf16_step0 is not None:
-        print(f"\n[{preset.name}] Untrained BF16 base eval loss (116 Semancy test rows): {bf16_step0:.4f}\n")
+        print(f"\n[{preset.name}] Untrained BF16 base eval loss ({dataset_name} test split): {bf16_step0:.4f}\n")
     header = (
         f"{'Arm':<14} {'BPW':>5} {'Loaded':>7} {'PeakVRAM':>9} {'Tok/s':>7} {'TTFS':>6} "
         f"{'Trn0..9':>8} {'Trn90..99':>9} {'QEval0':>7} {'QEval100':>8} {'BF16Mrg':>8} {'MrgAcc':>7} {'Digests':>7}"
@@ -825,7 +1042,8 @@ def parse_args() -> argparse.Namespace:
 
     for name in ("prefetch", "run", "eval", "report", "all"):
         p = sub.add_parser(name)
-        p.add_argument("--preset", choices=sorted(PRESETS), default="lfm2-moe")
+        p.add_argument("--preset", choices=sorted(PRESETS), default="gemma4-26b-moe")
+        p.add_argument("--dataset", choices=DATASET_CHOICES, default="ultrachat")
         p.add_argument("--out", type=Path, required=True, help="Scratch output directory on a verified large volume.")
         p.add_argument("--arms", type=str, default="all", help="Comma-separated arm names, or 'all'.")
         p.add_argument("--steps", type=int, default=DEFAULT_STEPS)
@@ -834,7 +1052,7 @@ def parse_args() -> argparse.Namespace:
         if name in ("run", "all"):
             p.add_argument("--gpus", type=str, default="0,1", help="Comma-separated GPU IDs for parallel training.")
         if name in ("eval", "all"):
-            p.add_argument("--eval-gpu", type=str, default="1", help="Single GPU ID for held-out evaluation.")
+            p.add_argument("--eval-gpu", type=str, default="0", help="Single GPU ID for held-out evaluation.")
     return parser.parse_args()
 
 
@@ -843,7 +1061,7 @@ def main() -> None:
     preset = PRESETS[args.preset]
     arms = select_arms(preset, args.arms)
     if args.cmd in ("prefetch", "all"):
-        prefetch_assets(preset, args.out, arms)
+        prefetch_assets(preset, args.out, arms, dataset_name=args.dataset)
     if args.cmd in ("run", "all"):
         gpus = [g.strip() for g in args.gpus.split(",") if g.strip()]
         run_parallel_arms(
@@ -854,11 +1072,12 @@ def main() -> None:
             steps=args.steps,
             batch_size=args.batch_size,
             grad_accum=args.grad_accum,
+            dataset_name=args.dataset,
         )
     if args.cmd in ("eval", "all"):
-        evaluate_all_arms(preset, args.out, arms, gpu_id=args.eval_gpu, steps=args.steps)
+        evaluate_all_arms(preset, args.out, arms, gpu_id=args.eval_gpu, steps=args.steps, dataset_name=args.dataset)
     if args.cmd in ("report", "all"):
-        print_report(preset, args.out, arms)
+        print_report(preset, args.out, arms, dataset_name=args.dataset)
 
 
 if __name__ == "__main__":

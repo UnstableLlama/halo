@@ -28,7 +28,6 @@ import modal
 
 os.environ.setdefault("MODAL_IMAGE_BUILDER_VERSION", "2025.06")
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_BASE_COMMIT = "f46dfdbb0bd1217101ed308fd449485d0602d01e"
 VOLUME_MOUNT = "/mnt/halo"
 
@@ -60,13 +59,14 @@ EXL3_TWO_GPU_TEST = "tests/gpu/trainers/lora/test_exl3_bank_lora_grad_sync.py"
 
 def build_git_bundle(base_commit: str) -> tuple[bytes, str, str]:
     """Create an in-memory git bundle containing ``base_commit`` and ``HEAD``."""
-    resolved_base = subprocess.check_output(["git", "rev-parse", base_commit], cwd=REPO_ROOT, text=True).strip()
-    resolved_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+    repo_root = Path(__file__).resolve().parents[3]
+    resolved_base = subprocess.check_output(["git", "rev-parse", base_commit], cwd=repo_root, text=True).strip()
+    resolved_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_root, text=True).strip()
     with tempfile.TemporaryDirectory(prefix="halo_modal_bundle_") as tmp:
         bundle_path = Path(tmp) / "repo.bundle"
         subprocess.run(
             ["git", "bundle", "create", str(bundle_path), "--all"],
-            cwd=REPO_ROOT,
+            cwd=repo_root,
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,

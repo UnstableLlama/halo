@@ -308,9 +308,9 @@ def test_placing_an_adapter_reads_the_device_off_the_trellis(monkeypatch):
         Exl3Linear, "rotated_weight", lambda self, *args: decodes.append(self) or rotated_weight(self, *args)
     )
     get_peft_model(Block(), LoraConfig(r=4, target_modules=["q_proj"]))
-    # PEFT still reads `weight` for the layer's shape, dtype and torchao dispatch; without `qweight` its
-    # module placement adds two reads per submodule of the new LoRA layer.
-    assert len(decodes) <= 3
+    # PEFT still reads `weight` for the layer's shape, dtype and torchao dispatch (two reads when torchao is
+    # installed, one otherwise); without `qweight` its module placement adds two reads per submodule of the new layer.
+    assert len(decodes) <= 4
 
 
 if __name__ == "__main__":
