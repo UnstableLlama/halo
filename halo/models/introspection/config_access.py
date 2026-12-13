@@ -82,12 +82,15 @@ def ties_word_embeddings(config) -> bool:
 
 
 def narrow_to_text_config(config):
-    """``config``'s text level for a class built from it alone. A composite states the tie at either level and a text
-    class reads only its own, so a tie stated only on the root comes along: the checkpoint was saved tied either way. A
-    sibling tower's flag describes that tower, and an older ``config.json`` can spell it out as a default."""
+    """``config``'s text level for a class built from it alone. A composite states the tie or checkpoint quantization at
+    the root and a text class reads only its own config, so root ``tie_word_embeddings`` and ``quantization_config``
+    come along when unset on the text level. A sibling tower's flag describes that tower."""
     text = text_config(config)
-    if text is not config and getattr(config, TIE_WORD_EMBEDDINGS_FLAG, False):
-        setattr(text, TIE_WORD_EMBEDDINGS_FLAG, True)
+    if text is not config:
+        if getattr(config, TIE_WORD_EMBEDDINGS_FLAG, False):
+            setattr(text, TIE_WORD_EMBEDDINGS_FLAG, True)
+        if getattr(config, "quantization_config", None) is not None and not getattr(text, "quantization_config", None):
+            text.quantization_config = config.quantization_config
     return text
 
 

@@ -333,6 +333,8 @@ def _execute_bitrate_sweep(
     dataset: str,
     steps: int,
     batch_size: int,
+    grad_accum: int,
+    arms: str,
     gpus: str,
 ) -> dict[str, Any]:
     """Run ``bitrate_sweep.py all`` inside a Modal container and persist ``summary.json`` + ``eval_results.json``."""
@@ -366,6 +368,10 @@ def _execute_bitrate_sweep(
             str(steps),
             "--batch-size",
             str(batch_size),
+            "--grad-accum",
+            str(grad_accum),
+            "--arms",
+            arms,
         ]
         proc = subprocess.run(cmd, cwd=checkout_dir, env=env, check=False)
         VOLUME.commit()
@@ -384,30 +390,79 @@ def _execute_bitrate_sweep(
         shutil.rmtree(checkout_dir.parent, ignore_errors=True)
 
 
-@app.function(image=BLACKWELL_IMAGE, gpu="B200:2", volumes={VOLUME_MOUNT: VOLUME}, timeout=6 * 3600)
+@app.function(
+    image=BLACKWELL_IMAGE, gpu="B200:2", volumes={VOLUME_MOUNT: VOLUME}, ephemeral_disk=524288, timeout=6 * 3600
+)
 def sweep_b200x2(
-    repo_bundle: bytes, base_commit: str, head_commit: str, preset: str, dataset: str, steps: int, batch_size: int
+    repo_bundle: bytes,
+    base_commit: str,
+    head_commit: str,
+    preset: str,
+    dataset: str,
+    steps: int,
+    batch_size: int,
+    grad_accum: int = 1,
+    arms: str = "all",
 ) -> dict[str, Any]:
     return _execute_bitrate_sweep(
-        repo_bundle, base_commit, head_commit, "B200x2", preset, dataset, steps, batch_size, "0,1"
+        repo_bundle, base_commit, head_commit, "B200x2", preset, dataset, steps, batch_size, grad_accum, arms, "0,1"
     )
 
 
-@app.function(image=HOPPER_IMAGE, gpu="H200:2", volumes={VOLUME_MOUNT: VOLUME}, timeout=6 * 3600)
+@app.function(
+    image=HOPPER_IMAGE, gpu="H200:2", volumes={VOLUME_MOUNT: VOLUME}, ephemeral_disk=524288, timeout=6 * 3600
+)
 def sweep_h200x2(
-    repo_bundle: bytes, base_commit: str, head_commit: str, preset: str, dataset: str, steps: int, batch_size: int
+    repo_bundle: bytes,
+    base_commit: str,
+    head_commit: str,
+    preset: str,
+    dataset: str,
+    steps: int,
+    batch_size: int,
+    grad_accum: int = 1,
+    arms: str = "all",
 ) -> dict[str, Any]:
     return _execute_bitrate_sweep(
-        repo_bundle, base_commit, head_commit, "H200x2", preset, dataset, steps, batch_size, "0,1"
+        repo_bundle, base_commit, head_commit, "H200x2", preset, dataset, steps, batch_size, grad_accum, arms, "0,1"
     )
 
 
-@app.function(image=BLACKWELL_IMAGE, gpu="B300", volumes={VOLUME_MOUNT: VOLUME}, timeout=6 * 3600)
+@app.function(
+    image=BLACKWELL_IMAGE, gpu="B300", volumes={VOLUME_MOUNT: VOLUME}, ephemeral_disk=524288, timeout=6 * 3600
+)
 def sweep_b300(
-    repo_bundle: bytes, base_commit: str, head_commit: str, preset: str, dataset: str, steps: int, batch_size: int
+    repo_bundle: bytes,
+    base_commit: str,
+    head_commit: str,
+    preset: str,
+    dataset: str,
+    steps: int,
+    batch_size: int,
+    grad_accum: int = 1,
+    arms: str = "all",
 ) -> dict[str, Any]:
     return _execute_bitrate_sweep(
-        repo_bundle, base_commit, head_commit, "B300", preset, dataset, steps, batch_size, "0"
+        repo_bundle, base_commit, head_commit, "B300", preset, dataset, steps, batch_size, grad_accum, arms, "0"
+    )
+
+
+@app.function(
+    image=BLACKWELL_IMAGE, gpu="B300:2", volumes={VOLUME_MOUNT: VOLUME}, ephemeral_disk=524288, timeout=6 * 3600
+)
+def sweep_b300x2(
+    repo_bundle: bytes,
+    base_commit: str,
+    head_commit: str,
+    preset: str,
+    dataset: str,
+    steps: int,
+    batch_size: int,
+    grad_accum: int = 1,
+    arms: str = "all",
+) -> dict[str, Any]:
+    return _execute_bitrate_sweep(
+        repo_bundle, base_commit, head_commit, "B300x2", preset, dataset, steps, batch_size, grad_accum, arms, "0,1"
     )
 
 
@@ -415,6 +470,7 @@ SWEEP_RUNNERS = {
     "B200X2": sweep_b200x2,
     "H200X2": sweep_h200x2,
     "B300": sweep_b300,
+    "B300X2": sweep_b300x2,
 }
 
 
@@ -429,6 +485,8 @@ def main(
     repeats: int = 3,
     steps: int = 15,
     batch_size: int = 4,
+    grad_accum: int = 1,
+    arms: str = "all",
     points: str = "",
     timeout_s: float = 1800.0,
     out_dir: str = "/mnt/two/tmp/modal_exl3_results",
@@ -506,10 +564,14 @@ def main(
         preset_list = [item.strip() for item in presets.split(",") if item.strip()]
         spawned_sweeps: list[tuple[str, str, Any]] = []
         for preset in preset_list:
-            resolved_gpu = ("B300" if preset == "nemotron3_5-120b-sc" else "H200X2") if gpu_arg == "AUTO" else gpu_arg
+            resolved_gpu = (
+                ("B300X2" if preset == "nemotron3_5-120b-sc" else "H200X2") if gpu_arg == "AUTO" else gpu_arg
+            )
             if resolved_gpu not in SWEEP_RUNNERS:
                 raise ValueError(f"Unsupported sweep --gpu {resolved_gpu!r}; valid choices: {sorted(SWEEP_RUNNERS)}")
             runner = SWEEP_RUNNERS[resolved_gpu]
+            preset_bs = 1 if (preset == "nemotron3_5-120b-sc" and batch_size == 4 and grad_accum == 1) else batch_size
+            preset_ga = 4 if (preset == "nemotron3_5-120b-sc" and batch_size == 4 and grad_accum == 1) else grad_accum
             spawned_sweeps.append(
                 (
                     preset,
@@ -521,7 +583,9 @@ def main(
                         preset,
                         dataset,
                         steps,
-                        batch_size,
+                        preset_bs,
+                        preset_ga,
+                        arms,
                     ),
                 )
             )

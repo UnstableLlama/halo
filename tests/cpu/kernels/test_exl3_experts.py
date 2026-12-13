@@ -192,8 +192,9 @@ def test_experts_of_differing_bitrates_stay_one_linear_each():
         Exl3LinearBank([bank.get_submodule(f"{expert_idx}.{names[1]}") for expert_idx in range(_EXPERTS)])
 
 
+@pytest.mark.parametrize("pad_bias", [False, True])
 @pytest.mark.parametrize("stack", [False, True])
-def test_gpt_oss_clamped_swiglu_and_biases_match_dense_container(stack):
+def test_gpt_oss_clamped_swiglu_and_biases_match_dense_container(stack, pad_bias):
     hidden, intermediate = 96, 40
     config = GptOssConfig(
         hidden_size=hidden,
@@ -204,12 +205,20 @@ def test_gpt_oss_clamped_swiglu_and_biases_match_dense_container(stack):
     )
     dense = GptOssExperts(config)
     names = ("gate_proj", "up_proj", "down_proj")
+    expert_buffers = _buffers(hidden, intermediate, names, bias=True)
+    if pad_bias:
+        for expert_dict in expert_buffers:
+            for proj_buffers in expert_dict.values():
+                raw = proj_buffers["bias"]
+                padded = torch.zeros(128, dtype=raw.dtype)
+                padded[: raw.numel()] = raw
+                proj_buffers["bias"] = padded
     quantized = Exl3Experts(
         hidden,
         intermediate,
         None,
         names,
-        _buffers(hidden, intermediate, names, bias=True),
+        expert_buffers,
         gate_fn=clamped_swiglu_gate(config.swiglu_alpha, config.swiglu_limit),
     )
     with torch.no_grad():
@@ -221,9 +230,9 @@ def test_gpt_oss_clamped_swiglu_and_biases_match_dense_container(stack):
             dense.gate_up_proj[expert_idx, :, 0::2].copy_(gate.weight.T)
             dense.gate_up_proj[expert_idx, :, 1::2].copy_(up.weight.T)
             dense.down_proj[expert_idx].copy_(down.weight.T)
-            dense.gate_up_proj_bias[expert_idx, 0::2].copy_(gate.bias)
-            dense.gate_up_proj_bias[expert_idx, 1::2].copy_(up.bias)
-            dense.down_proj_bias[expert_idx].copy_(down.bias)
+            dense.gate_up_proj_bias[expert_idx, 0::2].copy_(gate.bias[:intermediate])
+            dense.gate_up_proj_bias[expert_idx, 1::2].copy_(up.bias[:intermediate])
+            dense.down_proj_bias[expert_idx].copy_(down.bias[:hidden])
     if stack:
         assert quantized.stack_experts()
     # Large input amplitude exercises the clamping at +/-7.0.

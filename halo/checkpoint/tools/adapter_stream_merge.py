@@ -5,6 +5,8 @@ at a time."""
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import json
 import logging
 import math
@@ -62,7 +64,11 @@ from halo.kernels.exl3.experts import EXPERT_PROJECTION_NAMES
 from halo.model_loading.checkpoint_keys import build_key_plan
 from halo.model_loading.exl3_quantizer import EXL3_QUANT_METHOD
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError, instantiate_on_meta
-from halo.model_loading.model_preparation import resolve_auto_model_class, resolve_build_config
+from halo.model_loading.model_preparation import (
+    resolve_auto_model_class,
+    resolve_build_config,
+    resolve_text_only_config,
+)
 from halo.model_loading.tokenizer_setup import load_processing_class
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, is_sink_key, neutralized_sink_value
 from halo.models.introspection.config_access import TIE_WORD_EMBEDDINGS_FLAG, config_sources
@@ -494,12 +500,32 @@ def _tied_names(
     return names
 
 
+def _shell_live_names(shell: torch.nn.Module, base_keys: Collection[str]) -> dict[str, str]:
+    namespace = CheckpointNamespace.of(shell)
+    return build_key_plan(
+        base_keys, shell.state_dict(), namespace.conversions, namespace.base_model_prefix
+    ).live_renames()
+
+
+def _covers_targets(stored: dict[str, str], required: Collection[str], bank_prefixes: Collection[str]) -> bool:
+    return set(required) <= set(stored) and all(
+        any(live.startswith(f"{prefix}.") for live in stored) for prefix in bank_prefixes
+    )
+
+
 def _live_names(
-    base_dir: str, base_keys: Collection[str], required: Collection[str], trust_remote_code: bool, remedy: str
+    base_dir: str,
+    base_keys: Collection[str],
+    required: Collection[str],
+    trust_remote_code: bool,
+    remedy: str,
+    *,
+    bank_prefixes: Collection[str] = (),
 ) -> _LiveNames:
     """Each tensor name of the base's module tree → the key ``base_dir`` stores it under, planned as ``from_pretrained``
-    renames the checkpoint onto the config's widest class, built without weights, and the tied pair's names where
-    ``required`` holds a half of it.
+    renames the checkpoint onto the config's widest class (or its text-only sibling for a stacked EXL3 bank adapter
+    trained under ``text_only_model: true``, which has no in-memory merge), built without weights, and the tied pair's
+    names where ``required`` holds a half of it.
     A name the load fuses or splits out of other keys, or that no stored key supplies, has no entry. Raises for a
     remote-code config (an ``auto_map``) under ``trust_remote_code=False``. A class the meta device cannot build maps
     every stored key to itself when the base stores each ``required`` name verbatim; it raises naming ``remedy`` where
@@ -537,9 +563,19 @@ def _live_names(
             ) from e
         logger.warning(f"{e} The base stores every tensor the adapter rewrites under its module path; folding there.")
         return _LiveNames({key: key for key in base_keys}, frozenset())
-    namespace = CheckpointNamespace.of(shell)
-    plan = build_key_plan(base_keys, shell.state_dict(), namespace.conversions, namespace.base_model_prefix)
-    stored = plan.live_renames()
+    stored = _shell_live_names(shell, base_keys)
+    if bank_prefixes and not _covers_targets(stored, required, bank_prefixes):
+        with contextlib.suppress(ValueError, MetaShellBuildError):
+            text_shell = instantiate_on_meta(
+                base_dir,
+                resolve_auto_model_class(config, text_only=True),
+                resolve_text_only_config(copy.deepcopy(config)),
+                trust_remote_code=trust_remote_code,
+                config_only=True,
+            )
+            text_stored = _shell_live_names(text_shell, base_keys)
+            if _covers_targets(text_stored, required, bank_prefixes):
+                shell, stored = text_shell, text_stored
     return _LiveNames(stored, _tied_names(shell, stored, base_dir, required) if declares_tie else frozenset())
 
 
@@ -625,8 +661,9 @@ def _plan_merge(adapter_dir: str, config: dict, base_dir: str, trust_remote_code
     base = _base_tensors(base_dir)
     base_shapes = {key: stored.shape for key, stored in base.items()}
     remedy = _unmergeable_remedy(bool(adapter.experts or adapter.banks))
+    bank_prefixes = {container.rpartition(".")[0] for container in adapter.banks}
     stored, tied = (
-        _live_names(base_dir, base_shapes, by_live_name, trust_remote_code, remedy)
+        _live_names(base_dir, base_shapes, by_live_name, trust_remote_code, remedy, bank_prefixes=bank_prefixes)
         if by_live_name or sidecar or adapter.banks
         else _LiveNames({}, frozenset())
     )

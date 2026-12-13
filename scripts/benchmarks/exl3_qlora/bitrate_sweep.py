@@ -628,8 +628,9 @@ PRESETS: dict[str, PresetSpec] = {
                 model_revision=NEMOTRON_120B_BASE_REVISION,
                 prefers_high_free_vram=True,
                 extra_config={
-                    "use_grouped_gemm": True,
-                    "lora_target_modules": NEMOTRON_LINEAR_TARGETS,
+                    "use_grouped_gemm": False,
+                    "lora_target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj", "out_proj"],
+                    "lora_target_parameters": ["experts.up_proj", "experts.down_proj"],
                 },
             ),
         ),
@@ -1083,13 +1084,16 @@ def evaluate_all_arms(
             arm_eval["native_step0"] = results["bf16_base_step0"]
 
         # 2. Post-merge onto dense BF16 base checkpoint.
-        # MoE EXL3/EP adapters hold stacked 3-D expert factors that require streaming merge; dense 2-D LoRA adapters
-        # apply directly onto the BF16 base via PeftModel (we still exercise full disk streaming merge once on dense).
-        needs_streaming_merge = (preset.is_moe and arm.family in ("exl3", "bf16")) or (
+        # MoE EXL3 adapters hold stacked 3-D expert factors that require streaming merge; 2-D LoRA and PEFT
+        # target_parameters adapters apply directly onto the BF16 base via PeftModel (exercising streaming merge once
+        # on dense too).
+        needs_streaming_merge = (preset.is_moe and arm.family == "exl3") or (
             not preset.is_moe and arm.family == "exl3" and not verified_dense_stream_merge
         )
         if needs_streaming_merge:
-            temp_merged = out_dir / "_tmp_merged_bf16"
+            local_tmp = Path("/tmp")
+            merge_parent = local_tmp if shutil.disk_usage(local_tmp).free / 2**30 >= 260.0 else out_dir
+            temp_merged = merge_parent / "_tmp_merged_bf16"
             if temp_merged.exists():
                 shutil.rmtree(temp_merged)
             merge_adapter_streaming(

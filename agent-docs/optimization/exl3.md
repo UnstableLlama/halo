@@ -20,7 +20,7 @@ A converted linear stores, under the name its dense weight had:
 | `trellis` | int16 `[in / 16, out / 16, 16 × bitrate]`: one tail-biting bit ring per 16×16 tile |
 | `suh`, `svh` | fp16 per-channel scales on the input and output side (`su`, `sv`: packed signs of an early conversion) |
 | `mcg`, `mul1` | a marker naming the codebook; neither means 3INST |
-| `bias` | the layer's bias, when it has one |
+| `bias` | the layer's bias, when it has one (`out_features` or converter-padded to `padded_out_features`) |
 
 The effective `[in, out]` weight is `diag(suh) · H · decode(trellis) · H · diag(svh)`, with `H` the orthonormal
 Sylvester-Hadamard matrix block-diagonal at 128 and each side padded up to a multiple of 128.
@@ -60,8 +60,8 @@ Nemotron-H), while a conversion stores one linear per expert and projection (`<c
 keys by container and replaces supported stacked containers with an `Exl3Experts` (`halo/kernels/exl3/experts.py`):
 one `Exl3Linear` per expert and projection, registered as `<e>.<projection>` so the weight loader fills them from the
 checkpoint's own keys. Unsupported custom-gate or softcapped containers (such as Inkling 2) are refused loudly.
-When a composite EXL3 checkpoint is loaded into a text-only class (`text_only_model: true`), trellises under absent
-sibling vision/audio/MTP towers are skipped cleanly.
+When a composite EXL3 checkpoint is loaded into a text-only class (`text_only_model: true`), root `quantization_config`
+carries onto the text sub-config and trellises under absent sibling vision/audio/MTP towers are skipped cleanly.
 
 `Exl3Experts` keeps the container's `forward(hidden_states, top_k_index, top_k_weights)` contract, including the
 `num_experts` index that routes a slot nowhere, and its `num_experts`, `hidden_dim`, `intermediate_dim` and `act_fn`. It
@@ -114,8 +114,9 @@ python scripts/after_training/merge_peft_adapters.py \
 Linear adapters fold as over any base. A bank adapter's stacked factors are an expert layer's deltas in the matmul
 convention, `scaling * bmm(A, B)` per projection (normalizing both `gate_proj`/`up_proj`/`down_proj` and
 `w1`/`w3`/`w2`), and fold through the family's `ExpertLayout` as native expert LoRA does, with each projection's
-scaling read from the PEFT config. Without `--base_model` the merge raises before loading the EXL3 base, streaming or
-in memory.
+scaling read from the PEFT config. A bank adapter trained under `text_only_model: true` over a composite EXL3
+checkpoint folds into the composite dense base's language-model keys. Without `--base_model` the merge raises before
+loading the EXL3 base, streaming or in memory.
 
 ## Data parallelism
 

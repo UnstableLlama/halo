@@ -16,6 +16,8 @@ from transformers import (
 
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints import model_setup
+from halo.kernels.exl3.experts import Exl3Experts
+from halo.kernels.exl3.linear import Exl3Linear
 from halo.model_loading import model_preparation
 from halo.model_loading.lazy_safetensors.meta_shell import instantiate_on_meta
 from halo.model_loading.model_preparation import auto_load_model, resolve_auto_model_class, resolve_text_only_config
@@ -23,6 +25,7 @@ from halo.model_loading.parallel import loader
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.models.moe.family_specs import MOE_FAMILY_SPECS, CompositeTextLayout, MoEFamilySpec
 from halo.models.moe.router_logits import ROUTER_LOGITS_FORCED_OFF_ATTR, router_logits_forced_off
+from tests.common.exl3_checkpoints import write_exl3_twin
 from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, TINY_UNWRAPPED_COMPOSITE_FAMILIES, tiny_family_model
 
 _DECLARED_SIBLINGS = {"nemotron_h_omni": NemotronHForCausalLM, "minimax_m3_vl": MiniMaxM3VLForCausalLM}
@@ -168,11 +171,11 @@ def test_the_tool_load_reads_a_composite_checkpoint_through_the_narrowed_config(
     assert torch.equal(model.lm_head.weight, composite.language_model.lm_head.weight)
 
 
-def _run_config(path: str, *, text_only_model: bool) -> tuple:
+def _run_config(path: str, *, text_only_model: bool, use_grouped_gemm: bool = True) -> tuple:
     _, model_config, model_class, _ = loader._resolve_run_config(
         path,
         None,
-        ParallelismConfig(),
+        ParallelismConfig(use_grouped_gemm=use_grouped_gemm),
         torch.bfloat16,
         trust_remote_code=False,
         model_config_overrides=None,
@@ -256,6 +259,30 @@ def test_text_only_skips_the_vlm_branch_in_load_policy_model(monkeypatch):
     assert "probe" not in calls, "text_only_model=True must not enter the vlm_probe store phase"
     assert calls["args"].text_only_model is True
     assert result == ("model", "tokenizer", "tokenizer", False)
+
+
+def test_text_only_loads_composite_exl3_checkpoint_with_root_quantization_config(tmp_path):
+    """Composite EXL3 conversions record ``quantization_config`` on the root config alone; narrowing to the text
+    sub-config must carry it across so ``from_pretrained`` invokes ``Exl3Quantizer`` instead of expecting dense keys."""
+    composite = tiny_family_model(TINY_MOE_VLM_FAMILIES["nemotron_h_omni"]).eval()
+    write_exl3_twin(composite, str(tmp_path))
+    raw_config = json.loads((tmp_path / "config.json").read_text())
+    assert "quantization_config" in raw_config and "quantization_config" not in raw_config["text_config"]
+
+    model_config, model_class = _run_config(str(tmp_path), text_only_model=True, use_grouped_gemm=False)
+    assert model_class is AutoModelForCausalLM and model_config.model_type == "nemotron_h"
+    assert getattr(model_config, "quantization_config", None) is not None
+
+    loaded = auto_load_model(str(tmp_path), text_only=True, dtype=torch.float32).eval()
+    assert type(loaded) is NemotronHForCausalLM
+    assert any(isinstance(module, Exl3Linear) for module in loaded.modules())
+    assert any(isinstance(module, Exl3Experts) and module.is_stacked for module in loaded.modules())
+
+    input_ids = torch.randint(0, loaded.config.vocab_size, (2, 8), generator=torch.Generator().manual_seed(0))
+    with torch.no_grad():
+        expected = composite.language_model(input_ids=input_ids).logits
+        got = loaded(input_ids=input_ids).logits
+    torch.testing.assert_close(got, expected, rtol=1e-3, atol=1e-3)
 
 
 if __name__ == "__main__":

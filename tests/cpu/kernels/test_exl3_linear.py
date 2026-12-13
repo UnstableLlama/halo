@@ -29,7 +29,7 @@ def _linear(in_features, out_features, **kwargs) -> Exl3Linear:
 
 
 def _dense_reference(linear: Exl3Linear, x: torch.Tensor) -> torch.Tensor:
-    return F.linear(x, linear.weight, None if linear.bias is None else linear.bias.double())
+    return F.linear(x, linear.weight, None if linear.bias is None else linear.bias[: linear.out_features].double())
 
 
 @pytest.mark.parametrize(
@@ -311,6 +311,24 @@ def test_placing_an_adapter_reads_the_device_off_the_trellis(monkeypatch):
     # PEFT still reads `weight` for the layer's shape, dtype and torchao dispatch (two reads when torchao is
     # installed, one otherwise); without `qweight` its module placement adds two reads per submodule of the new layer.
     assert len(decodes) <= 4
+
+
+def test_block_padded_bias_trims_to_out_features_and_wrong_bias_width_raises():
+    buffers = random_exl3_buffers(250, 200, bias=True)
+    padded_bias = torch.full((256,), 99.0, dtype=buffers["bias"].dtype)
+    padded_bias[:200] = buffers["bias"]
+    buffers["bias"] = padded_bias
+    linear = Exl3Linear(250, 200, buffers)
+    linear.dense_dtype = torch.float64
+    x = torch.randn(2, 4, 250, dtype=torch.float64, requires_grad=True)
+
+    got, expected = linear(x), _dense_reference(linear, x)
+    assert got.shape == (2, 4, 200)
+    torch.testing.assert_close(got, expected, rtol=1e-9, atol=1e-9)
+
+    bad_buffers = {**random_exl3_buffers(128, 200), "bias": torch.zeros(201, dtype=torch.float16)}
+    with pytest.raises(ValueError, match="The bias .* does not match out_features 200"):
+        Exl3Linear(128, 200, bad_buffers)
 
 
 if __name__ == "__main__":

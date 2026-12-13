@@ -371,6 +371,11 @@ class Exl3Linear(nn.Linear):
                     f"The trellis {tuple(self.trellis.shape)} stores {padded} {name}, which is not {features} "
                     f"padded up to a multiple of {ROTATION_BLOCK}: the checkpoint is not this layer's."
                 )
+        if self.bias is not None and self.bias.shape not in ((out_features,), (self.padded_out_features,)):
+            raise ValueError(
+                f"The bias {tuple(self.bias.shape)} does not match out_features {out_features} "
+                f"(or padded {self.padded_out_features}): the checkpoint is not this layer's."
+            )
         # What `.weight` reports, so a caller sizing an adapter off the base layer's weight follows the run.
         self.dense_dtype = torch.float16
 
@@ -456,7 +461,7 @@ class Exl3Linear(nn.Linear):
             out_width=self.out_features,
             scale_before=False,
         )
-        return y if self.bias is None else y + self.bias.to(y.dtype)
+        return y if self.bias is None else y + self.bias[: self.out_features].to(y.dtype)
 
     def extra_repr(self) -> str:
         return f"{super().extra_repr()}, bits_per_weight={self.bits_per_weight:g}, codebook={self.codebook}"

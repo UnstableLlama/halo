@@ -16,13 +16,14 @@ from halo.checkpoint.adapters import is_expert_lora_key
 from halo.checkpoint.tools.adapter_merge import merge_peft_adapter
 from halo.kernels.exl3.experts import Exl3LinearBank
 from halo.model_loading.exl3_expert_lora import Exl3LinearBankLora, register_exl3_expert_lora
+from halo.model_loading.model_preparation import auto_load_model
 from tests.common.exl3_checkpoints import (
     TINY_MOE_EXPERTS,
     TINY_MOE_LAYERS,
     build_tiny_qwen3_moe,
     write_exl3_twin,
 )
-from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
 
 _PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 _TARGETS = r".*\.experts\.(gate_proj|up_proj|down_proj)"
@@ -313,6 +314,35 @@ def test_nemotron_h_end_to_end_load_lora_backward_and_streaming_merge(tmp_path):
 
     merge_peft_adapter(adapter_dir, merged_dir, base_model=dense_dir, verbose=False)
     merged = AutoModelForCausalLM.from_pretrained(merged_dir, dtype=torch.float32).eval()
+    torch.testing.assert_close(merged(input_ids).logits, adapted, rtol=3e-3, atol=3e-3)
+
+
+def test_nemotron_h_omni_text_only_exl3_streaming_merge_into_composite_base(tmp_path):
+    torch.manual_seed(0)
+    composite = tiny_family_model(TINY_MOE_VLM_FAMILIES["nemotron_h_omni"]).eval()
+    exl3_dir, dense_dir, merged_dir = str(tmp_path / "exl3"), str(tmp_path / "dense"), str(tmp_path / "merged")
+    os.makedirs(exl3_dir)
+    write_exl3_twin(composite, exl3_dir)
+    composite.save_pretrained(dense_dir)
+
+    model = auto_load_model(exl3_dir, text_only=True, dtype=torch.float32)
+    config = LoraConfig(r=_RANK, lora_alpha=_ALPHA, target_modules=["q_proj", "v_proj", "up_proj", "down_proj"])
+    register_exl3_expert_lora(model, config)
+    peft_model = get_peft_model(model, config).eval()
+    generator = torch.Generator().manual_seed(13)
+    with torch.no_grad():
+        for name, parameter in peft_model.named_parameters():
+            if ".lora_B." in name:
+                parameter.copy_(torch.randn(parameter.shape, generator=generator) * 0.05)
+    input_ids = torch.randint(0, peft_model.config.vocab_size, (2, 9), generator=torch.Generator().manual_seed(1))
+    adapted = peft_model(input_ids).logits
+    assert (adapted - composite.language_model(input_ids).logits).abs().max() > 1e-2
+
+    adapter_dir = str(tmp_path / "adapter")
+    peft_model.save_pretrained(adapter_dir)
+    merge_peft_adapter(adapter_dir, merged_dir, base_model=dense_dir, verbose=False)
+
+    merged = auto_load_model(merged_dir, text_only=True, dtype=torch.float32).eval()
     torch.testing.assert_close(merged(input_ids).logits, adapted, rtol=3e-3, atol=3e-3)
 
 

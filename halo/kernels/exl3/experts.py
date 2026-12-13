@@ -172,7 +172,12 @@ class Exl3LinearBank(nn.Module):
         self.register_buffer("trellis", torch.stack([linear.trellis for linear in linears]))
         self.register_buffer("suh", torch.stack([scale_in for scale_in, _ in scales]))
         self.register_buffer("svh", torch.stack([scale_out for _, scale_out in scales]))
-        self.register_buffer("bias", None if first.bias is None else torch.stack([linear.bias for linear in linears]))
+        self.register_buffer(
+            "bias",
+            None
+            if first.bias is None
+            else torch.stack([linear.bias[: self.out_features] for linear in linears]).contiguous(),
+        )
 
     def _apply(self, fn, recurse=True):
         orig_scales = {
