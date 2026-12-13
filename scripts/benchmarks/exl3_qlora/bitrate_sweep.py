@@ -79,7 +79,7 @@ MINISTRAL3_TEXT_REGEX = (
     r".*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
 )
 QWEN3_8_TEXT_REGEX = (
-    r".*language_model\.layers\.\d+\."
+    r".*(?:language_model\.)?layers\.\d+\."
     r"(self_attn\.(q_proj|k_proj|v_proj|o_proj)"
     r"|linear_attn\.(in_proj_qkv|in_proj_z|in_proj_b|in_proj_a|out_proj)"
     r"|mlp\.(gate_proj|up_proj|down_proj))"
@@ -496,10 +496,12 @@ PRESETS: dict[str, PresetSpec] = {
         base_revision=QWEN3_8_27B_BASE_REVISION,
         exl3_model=QWEN3_8_27B_EXL3_MODEL,
         is_moe=False,
+        text_only=True,
         assistant_template="<|im_start|>assistant\n",
         pad_token="<|endoftext|>",
         eos_token="<|im_end|>",
         chat_template="jinja-templates/qwen3/qwen3-multiturn.jinja",
+        extra_sft_config={"text_only_model": True},
         arms=(
             *(
                 SweepArm(
@@ -1088,7 +1090,7 @@ def evaluate_all_arms(
         # target_parameters adapters apply directly onto the BF16 base via PeftModel (exercising streaming merge once
         # on dense too).
         needs_streaming_merge = (preset.is_moe and arm.family == "exl3") or (
-            not preset.is_moe and arm.family == "exl3" and not verified_dense_stream_merge
+            not preset.is_moe and not preset.text_only and arm.family == "exl3" and not verified_dense_stream_merge
         )
         if needs_streaming_merge:
             local_tmp = Path("/tmp")

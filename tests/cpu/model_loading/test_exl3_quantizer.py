@@ -179,6 +179,20 @@ def test_a_trellis_without_a_linear_is_refused(twin):
         AutoModelForCausalLM.from_pretrained(directory, dtype=torch.float32)
 
 
+def test_absent_top_or_backbone_nested_vision_and_mtp_towers_are_skipped(twin):
+    dense, directory = twin
+    path = os.path.join(directory, "model.safetensors")
+    state = load_file(path)
+    sample = state["model.layers.0.mlp.gate_proj.trellis"].clone()
+    state["model.visual.blocks.0.attn.k_proj.trellis"] = sample
+    state["mtp.layers.0.self_attn.q_proj.trellis"] = sample.clone()
+    save_file(state, path, metadata={"format": "pt"})
+
+    loaded = AutoModelForCausalLM.from_pretrained(directory, dtype=torch.float32).eval()
+    ids = torch.randint(0, 384, (2, 7), generator=torch.Generator().manual_seed(5))
+    torch.testing.assert_close(loaded(ids).logits, dense(ids).logits, rtol=1e-4, atol=1e-4)
+
+
 def test_a_declared_conversion_without_a_trellis_is_refused(tmp_path):
     dense = _dense()
     dense.save_pretrained(str(tmp_path))

@@ -116,9 +116,15 @@ def _is_ignored_unexpected(model: nn.Module, key: str) -> bool:
 
 def _is_absent_sibling_tower(model: nn.Module, prefix: str) -> bool:
     """Whether ``prefix`` sits under a vision/audio/MTP tower that ``model`` (e.g. a text-only load of a composite
-    EXL3 checkpoint) does not carry."""
-    root = prefix.split(".", 1)[0]
-    return root in _NON_TEXT_TOWER_ROOTS and root not in model._modules
+    EXL3 checkpoint, rooted at ``visual.*`` or ``model.visual.*``) does not carry."""
+    current: nn.Module | None = model
+    for part in prefix.split(".")[:2]:
+        if current is None:
+            break
+        if part in _NON_TEXT_TOWER_ROOTS and part not in current._modules:
+            return True
+        current = current._modules.get(part)
+    return False
 
 
 class Exl3Quantizer(HfQuantizer):
