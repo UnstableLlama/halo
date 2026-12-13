@@ -321,6 +321,101 @@ TRACK_RUNNERS = {
     "H100": track_h100,
     "RTX-PRO-6000": track_rtx6000,
 }
+B300_REQUIRED_PRESETS = frozenset({"opt-gpt-oss", "opt-nemotron", "opt-mistral-119b"})
+
+
+def _execute_bitrate_sweep(
+    repo_bundle: bytes,
+    base_commit: str,
+    head_commit: str,
+    gpu_label: str,
+    preset: str,
+    dataset: str,
+    steps: int,
+    batch_size: int,
+    gpus: str,
+) -> dict[str, Any]:
+    """Run ``bitrate_sweep.py all`` inside a Modal container and persist ``summary.json`` + ``eval_results.json``."""
+    started = time.monotonic()
+    checkout_dir, env = _prepare_remote_checkout(repo_bundle, base_commit, head_commit)
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    remote_out = Path(VOLUME_MOUNT) / "sweeps" / gpu_label.lower() / f"{preset}-{dataset}-{stamp}"
+    remote_out.mkdir(parents=True, exist_ok=True)
+    try:
+        smi = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader"],
+            text=True,
+        ).strip()
+        print(f"[sweep:{gpu_label}:{preset}] GPUs:\n{smi}", flush=True)
+        cmd = [
+            "python",
+            "-u",
+            "scripts/benchmarks/exl3_qlora/bitrate_sweep.py",
+            "all",
+            "--preset",
+            preset,
+            "--dataset",
+            dataset,
+            "--out",
+            str(remote_out),
+            "--gpus",
+            gpus,
+            "--eval-gpu",
+            "0",
+            "--steps",
+            str(steps),
+            "--batch-size",
+            str(batch_size),
+        ]
+        proc = subprocess.run(cmd, cwd=checkout_dir, env=env, check=False)
+        VOLUME.commit()
+        summary_file = remote_out / "summary.json"
+        if proc.returncode != 0 or not summary_file.is_file():
+            raise RuntimeError(f"bitrate_sweep.py failed for {preset} on {gpu_label} (rc={proc.returncode})")
+        summary = json.loads(summary_file.read_text())
+        summary["modal_gpu_label"] = gpu_label
+        summary["nvidia_smi"] = smi
+        summary["remote_out"] = str(remote_out)
+        summary["wall_minutes"] = round((time.monotonic() - started) / 60.0, 2)
+        summary_file.write_text(json.dumps(summary, indent=2) + "\n")
+        VOLUME.commit()
+        return summary
+    finally:
+        shutil.rmtree(checkout_dir.parent, ignore_errors=True)
+
+
+@app.function(image=BLACKWELL_IMAGE, gpu="B200:2", volumes={VOLUME_MOUNT: VOLUME}, timeout=6 * 3600)
+def sweep_b200x2(
+    repo_bundle: bytes, base_commit: str, head_commit: str, preset: str, dataset: str, steps: int, batch_size: int
+) -> dict[str, Any]:
+    return _execute_bitrate_sweep(
+        repo_bundle, base_commit, head_commit, "B200x2", preset, dataset, steps, batch_size, "0,1"
+    )
+
+
+@app.function(image=HOPPER_IMAGE, gpu="H200:2", volumes={VOLUME_MOUNT: VOLUME}, timeout=6 * 3600)
+def sweep_h200x2(
+    repo_bundle: bytes, base_commit: str, head_commit: str, preset: str, dataset: str, steps: int, batch_size: int
+) -> dict[str, Any]:
+    return _execute_bitrate_sweep(
+        repo_bundle, base_commit, head_commit, "H200x2", preset, dataset, steps, batch_size, "0,1"
+    )
+
+
+@app.function(image=BLACKWELL_IMAGE, gpu="B300", volumes={VOLUME_MOUNT: VOLUME}, timeout=6 * 3600)
+def sweep_b300(
+    repo_bundle: bytes, base_commit: str, head_commit: str, preset: str, dataset: str, steps: int, batch_size: int
+) -> dict[str, Any]:
+    return _execute_bitrate_sweep(
+        repo_bundle, base_commit, head_commit, "B300", preset, dataset, steps, batch_size, "0"
+    )
+
+
+SWEEP_RUNNERS = {
+    "B200X2": sweep_b200x2,
+    "H200X2": sweep_h200x2,
+    "B300": sweep_b300,
+}
 
 
 @app.local_entrypoint()
@@ -329,9 +424,11 @@ def main(
     gpu: str = "both",
     presets: str = "opt-gemma",
     baseline: str = "auto",
+    dataset: str = "ultrachat",
     base: str = DEFAULT_BASE_COMMIT,
     repeats: int = 3,
     steps: int = 15,
+    batch_size: int = 4,
     points: str = "",
     timeout_s: float = 1800.0,
     out_dir: str = "/mnt/two/tmp/modal_exl3_results",
@@ -366,35 +463,82 @@ def main(
         return
 
     if action == "track":
-        gpu_key = gpu.upper()
-        if gpu_key not in TRACK_RUNNERS:
-            raise ValueError(f"Unsupported --gpu {gpu!r}; valid choices: {sorted(TRACK_RUNNERS)}")
-        runner = TRACK_RUNNERS[gpu_key]
+        gpu_arg = gpu.upper()
+        if gpu_arg != "AUTO" and gpu_arg not in TRACK_RUNNERS:
+            raise ValueError(f"Unsupported --gpu {gpu!r}; valid choices: ['AUTO', *{sorted(TRACK_RUNNERS)}]")
         preset_list = [item.strip() for item in presets.split(",") if item.strip()]
-        spawned = [
-            (
-                preset,
-                runner.spawn(
-                    bundle_bytes,
-                    resolved_base,
-                    resolved_head,
+        spawned: list[tuple[str, str, Any]] = []
+        for preset in preset_list:
+            resolved_gpu = ("B300" if preset in B300_REQUIRED_PRESETS else "B200") if gpu_arg == "AUTO" else gpu_arg
+            runner = TRACK_RUNNERS[resolved_gpu]
+            spawned.append(
+                (
                     preset,
-                    baseline,
-                    repeats,
-                    steps,
-                    points,
-                    timeout_s,
-                ),
+                    resolved_gpu,
+                    runner.spawn(
+                        bundle_bytes,
+                        resolved_base,
+                        resolved_head,
+                        preset,
+                        baseline,
+                        repeats,
+                        steps,
+                        points,
+                        timeout_s,
+                    ),
+                )
             )
-            for preset in preset_list
-        ]
-        print(f"[modal_bench] Spawned {len(spawned)} parallel {gpu_key} benchmark container(s): {preset_list}")
-        for preset, call in spawned:
+        plan_desc = [f"{p}@{g}" for p, g, _ in spawned]
+        print(f"[modal_bench] Spawned {len(spawned)} parallel benchmark container(s): {plan_desc}", flush=True)
+        for preset, resolved_gpu, call in spawned:
             report = call.get()
-            dest = out_root / gpu_key.lower() / f"{preset}-{baseline}" / "result.json"
+            dest = out_root / resolved_gpu.lower() / f"{preset}-{baseline}" / "result.json"
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(json.dumps(report, indent=2) + "\n")
-            print(f"[modal_bench] Completed {preset} on {gpu_key} ({report['wall_minutes']} min) -> {dest}")
+            print(
+                f"[modal_bench] Completed {preset} on {resolved_gpu} ({report['wall_minutes']} min) -> {dest}",
+                flush=True,
+            )
         return
 
-    raise ValueError(f"Unknown --action {action!r}; expected 'smoke' or 'track'.")
+    if action == "sweep":
+        gpu_arg = gpu.upper()
+        preset_list = [item.strip() for item in presets.split(",") if item.strip()]
+        spawned_sweeps: list[tuple[str, str, Any]] = []
+        for preset in preset_list:
+            resolved_gpu = ("B300" if preset == "nemotron3_5-120b-sc" else "H200X2") if gpu_arg == "AUTO" else gpu_arg
+            if resolved_gpu not in SWEEP_RUNNERS:
+                raise ValueError(f"Unsupported sweep --gpu {resolved_gpu!r}; valid choices: {sorted(SWEEP_RUNNERS)}")
+            runner = SWEEP_RUNNERS[resolved_gpu]
+            spawned_sweeps.append(
+                (
+                    preset,
+                    resolved_gpu,
+                    runner.spawn(
+                        bundle_bytes,
+                        resolved_base,
+                        resolved_head,
+                        preset,
+                        dataset,
+                        steps,
+                        batch_size,
+                    ),
+                )
+            )
+        print(
+            f"[modal_bench] Spawned {len(spawned_sweeps)} parallel sweep container(s): "
+            f"{[f'{p}@{g}' for p, g, _ in spawned_sweeps]}",
+            flush=True,
+        )
+        for preset, resolved_gpu, call in spawned_sweeps:
+            summary = call.get()
+            dest = out_root / "sweeps" / resolved_gpu.lower() / f"{preset}-{dataset}" / "summary.json"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(json.dumps(summary, indent=2) + "\n")
+            print(
+                f"[modal_bench] Completed sweep {preset} on {resolved_gpu} ({summary['wall_minutes']} min) -> {dest}",
+                flush=True,
+            )
+        return
+
+    raise ValueError(f"Unknown --action {action!r}; expected 'smoke', 'track', or 'sweep'.")

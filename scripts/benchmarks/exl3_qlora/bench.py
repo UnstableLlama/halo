@@ -187,7 +187,8 @@ TRACKS: dict[str, TrackSpec] = {
     ),
     "opt-gpt-oss": TrackSpec(
         track="opt-gpt-oss",
-        base_model="openai/gpt-oss-120b",
+        base_model="unsloth/gpt-oss-120b-BF16",
+        base_revision="859f0c25dc39736936ad8bc7b946095ffd9a4c69",
         exl3_model="turboderp/gpt-oss-120b-exl3",
         exl3_revision="3.00bpw",
         is_moe=True,
@@ -199,16 +200,17 @@ TRACKS: dict[str, TrackSpec] = {
         extra_config={
             "moe_balancing": "none",
             "reset_sinks": True,
-            "attn_implementation": "sdpa",
+            "attn_implementation": "flash_attention_2",
             "chat_template": "jinja-templates/gpt-oss/gpt-oss-multiturn.jinja",
             "force_chat_template": True,
             "assistant_message_template": "<|start|>assistant<|channel|>final<|message|>",
         },
-        notes="gpt-oss-120b: ~240 GiB dequantized BF16 -> 44.2 GiB EXL3 (3.00 bpw) with clamped SwiGLU + biases.",
+        notes="gpt-oss-120b: ~240 GiB BF16 -> 44.2 GiB EXL3 (3.00 bpw) with clamped SwiGLU + biases.",
     ),
     "opt-nemotron": TrackSpec(
         track="opt-nemotron",
         base_model="nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
+        base_revision="fb0ee0bc6b3f70342afd8d84cb80dbadbaa8a1fe",
         exl3_model="turboderp/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-exl3",
         exl3_revision="sc_3.23bpw",
         is_moe=True,
@@ -451,31 +453,33 @@ def cmd_print_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def _validate_yaml_on_tree(tree: Path, cfg: dict[str, Any]) -> None:
-    """Parse ``cfg`` through ``tree``'s own HaloArgumentParser in a clean CPU subprocess."""
-    check_cfg = {**cfg, "use_cpu": True, "bf16": False}
-    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fh:
-        yaml.safe_dump(check_cfg, fh, sort_keys=False)
-        cfg_path = fh.name
-    snippet = (
-        "import sys; "
-        "from trl import SFTConfig; "
-        "from halo.configs.parallelism_arguments import ParallelismArguments; "
-        "from halo.configs.parser import HaloArgumentParser; "
-        "from halo.configs.script_arguments import ModelArguments; "
-        "from halo.configs.sft import SFTScriptArguments; "
-        "HaloArgumentParser((SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments))"
-        ".parse_yaml_file(sys.argv[1])"
-    )
-    env = {**os.environ, "PYTHONPATH": str(tree), "CUDA_VISIBLE_DEVICES": "", "PYTHONDONTWRITEBYTECODE": "1"}
-    try:
+def _validate_yamls_on_tree(tree: Path, configs: list[dict[str, Any]]) -> None:
+    """Parse ``configs`` through ``tree``'s own HaloArgumentParser in a single clean CPU subprocess."""
+    if not configs:
+        return
+    with tempfile.TemporaryDirectory(prefix="halo_exl3_yaml_check_") as tmp:
+        paths: list[str] = []
+        for idx, cfg in enumerate(configs):
+            check_cfg = {**cfg, "use_cpu": True, "bf16": False}
+            path = Path(tmp) / f"cfg_{idx}.yaml"
+            path.write_text(yaml.safe_dump(check_cfg, sort_keys=False))
+            paths.append(str(path))
+        snippet = (
+            "import sys; "
+            "from trl import SFTConfig; "
+            "from halo.configs.parallelism_arguments import ParallelismArguments; "
+            "from halo.configs.parser import HaloArgumentParser; "
+            "from halo.configs.script_arguments import ModelArguments; "
+            "from halo.configs.sft import SFTScriptArguments; "
+            "p = HaloArgumentParser((SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments)); "
+            "[p.parse_yaml_file(f) for f in sys.argv[1:]]"
+        )
+        env = {**os.environ, "PYTHONPATH": str(tree), "CUDA_VISIBLE_DEVICES": ""}
         proc = subprocess.run(
-            [sys.executable, "-c", snippet, cfg_path], cwd=tree, env=env, capture_output=True, text=True
+            [sys.executable, "-c", snippet, *paths], cwd=tree, env=env, capture_output=True, text=True
         )
         if proc.returncode != 0:
             raise RuntimeError(f"Config parse failed on {tree}:\n{proc.stderr or proc.stdout}")
-    finally:
-        os.unlink(cfg_path)
 
 
 def cmd_dry_run(args: argparse.Namespace) -> int:
@@ -488,6 +492,7 @@ def cmd_dry_run(args: argparse.Namespace) -> int:
         tmp_base = tempfile.TemporaryDirectory(prefix="halo_exl3_base_dryrun_")
         base_tree = _export_base_tree(base_commit, Path(tmp_base.name) / base_commit[:12])
     try:
+        by_tree: dict[Path, list[tuple[str, str, dict[str, Any]]]] = {}
         for name in presets:
             spec = TRACKS[name]
             seq, batch = _parse_point(spec.default_points[0])
@@ -506,7 +511,10 @@ def cmd_dry_run(args: argparse.Namespace) -> int:
                     steps=args.steps,
                     output_dir="/tmp/exl3_dryrun_out",
                 )
-                _validate_yaml_on_tree(tree, cfg)
+                by_tree.setdefault(tree, []).append((name, label, cfg))
+        for tree, entries in by_tree.items():
+            _validate_yamls_on_tree(tree, [cfg for _, _, cfg in entries])
+            for name, label, cfg in entries:
                 print(
                     f"[dry-run] {name:<16} {label:<10} OK -> {cfg['model_name_or_path']} "
                     f"(use_grouped_gemm={cfg['use_grouped_gemm']}, load_in_4bit={cfg.get('load_in_4bit', False)})"

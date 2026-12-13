@@ -49,7 +49,7 @@ from halo.checkpoint.tools.adapter_stream_merge import merge_adapter_streaming  
 from halo.data.completion_spans import PADDED_SPAN_POLICY, build_training_labels  # noqa: E402
 from halo.data.turn_markers import resolve_eos_token_ids  # noqa: E402
 from halo.model_loading.exl3_expert_lora import register_exl3_expert_lora  # noqa: E402
-from halo.model_loading.model_preparation import resolve_auto_model_class  # noqa: E402
+from halo.model_loading.model_preparation import apply_family_patches, auto_load_model  # noqa: E402
 
 ULTRACHAT_DATASET = "HuggingFaceH4/ultrachat_200k"
 ULTRACHAT_REVISION = "8049631c405ae6576f93f445c6b8166f76f5505a"
@@ -78,6 +78,14 @@ GEMMA4_EP_EXPERT_TARGETS = ["gate_up_proj", "down_proj"]
 MINISTRAL3_TEXT_REGEX = (
     r".*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
 )
+QWEN3_8_TEXT_REGEX = (
+    r".*language_model\.layers\.\d+\."
+    r"(self_attn\.(q_proj|k_proj|v_proj|o_proj)"
+    r"|linear_attn\.(in_proj_qkv|in_proj_z|in_proj_b|in_proj_a|out_proj)"
+    r"|mlp\.(gate_proj|up_proj|down_proj))"
+)
+NEMOTRON_LINEAR_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj", "out_proj", "up_proj", "down_proj"]
+NEMOTRON_EP_EXPERT_TARGETS = ["up_proj", "down_proj"]
 
 
 @dataclass(frozen=True)
@@ -108,6 +116,7 @@ class PresetSpec:
     arms: tuple[SweepArm, ...]
     lora_r: int = DEFAULT_LORA_R
     lora_alpha: int = DEFAULT_LORA_ALPHA
+    text_only: bool = False
     chat_template: str | None = None
     extra_sft_config: dict[str, Any] = field(default_factory=dict)
 
@@ -127,6 +136,14 @@ GEMMA4_EXL3_MODEL = "turboderp/gemma-4-26B-A4B-it-exl3"
 MINISTRAL3_14B_BASE_MODEL = "mistralai/Ministral-3-14B-Instruct-2512-BF16"
 MINISTRAL3_14B_BASE_REVISION = "e4cc03482199411cf0051723b3303e2c6a93c8b6"
 MINISTRAL3_14B_EXL3_MODEL = "turboderp/Ministral-3-14B-Instruct-2512-exl3"
+
+QWEN3_8_27B_BASE_MODEL = "Qwen/Qwen3.8-27B"
+QWEN3_8_27B_BASE_REVISION = "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
+QWEN3_8_27B_EXL3_MODEL = "turboderp/Qwen3.8-27B-exl3"
+
+NEMOTRON_120B_BASE_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16"
+NEMOTRON_120B_BASE_REVISION = "fb0ee0bc6b3f70342afd8d84cb80dbadbaa8a1fe"
+NEMOTRON_120B_EXL3_MODEL = "turboderp/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-exl3"
 
 PRESETS: dict[str, PresetSpec] = {
     "lfm2-moe": PresetSpec(
@@ -470,6 +487,150 @@ PRESETS: dict[str, PresetSpec] = {
                 model_revision=MINISTRAL3_14B_BASE_REVISION,
                 prefers_high_free_vram=True,
                 extra_config={"lora_target_modules": MINISTRAL3_TEXT_REGEX},
+            ),
+        ),
+    ),
+    "qwen3_8-27b-scp": PresetSpec(
+        name="qwen3_8-27b-scp",
+        base_model=QWEN3_8_27B_BASE_MODEL,
+        base_revision=QWEN3_8_27B_BASE_REVISION,
+        exl3_model=QWEN3_8_27B_EXL3_MODEL,
+        is_moe=False,
+        assistant_template="<|im_start|>assistant\n",
+        pad_token="<|endoftext|>",
+        eos_token="<|im_end|>",
+        chat_template="jinja-templates/qwen3/qwen3-multiturn.jinja",
+        arms=(
+            *(
+                SweepArm(
+                    name=f"exl3-{rev.lower()}",
+                    family="exl3",
+                    bpw=float(rev.removeprefix("SCP_").removesuffix("bpw")),
+                    model_name_or_path=QWEN3_8_27B_EXL3_MODEL,
+                    model_revision=rev,
+                    extra_config={"lora_target_modules": QWEN3_8_TEXT_REGEX},
+                )
+                for rev in (
+                    "SCP_1.75bpw",
+                    "SCP_2.00bpw",
+                    "SCP_2.20bpw",
+                    "SCP_3.00bpw",
+                    "SCP_4.00bpw",
+                    "SCP_5.00bpw",
+                    "SCP_6.00bpw",
+                )
+            ),
+            SweepArm(
+                name="exl3-legacy_2.00bpw",
+                family="exl3",
+                bpw=2.00,
+                model_name_or_path=QWEN3_8_27B_EXL3_MODEL,
+                model_revision="2.00bpw",
+                extra_config={"lora_target_modules": QWEN3_8_TEXT_REGEX},
+            ),
+            SweepArm(
+                name="bnb-4bit-nf4",
+                family="bnb4",
+                bpw=4.50,
+                model_name_or_path=QWEN3_8_27B_BASE_MODEL,
+                model_revision=QWEN3_8_27B_BASE_REVISION,
+                prefers_high_free_vram=True,
+                extra_config={
+                    "load_in_4bit": True,
+                    "use_bnb_nested_quant": True,
+                    "bnb_4bit_quant_type": "nf4",
+                    "lora_target_modules": QWEN3_8_TEXT_REGEX,
+                },
+            ),
+            SweepArm(
+                name="bnb-8bit",
+                family="bnb8",
+                bpw=8.50,
+                model_name_or_path=QWEN3_8_27B_BASE_MODEL,
+                model_revision=QWEN3_8_27B_BASE_REVISION,
+                prefers_high_free_vram=True,
+                extra_config={
+                    "load_in_8bit": True,
+                    "lora_target_modules": QWEN3_8_TEXT_REGEX,
+                },
+            ),
+            SweepArm(
+                name="bf16-lora",
+                family="bf16",
+                bpw=16.00,
+                model_name_or_path=QWEN3_8_27B_BASE_MODEL,
+                model_revision=QWEN3_8_27B_BASE_REVISION,
+                prefers_high_free_vram=True,
+                extra_config={"lora_target_modules": QWEN3_8_TEXT_REGEX},
+            ),
+        ),
+    ),
+    "nemotron3_5-120b-sc": PresetSpec(
+        name="nemotron3_5-120b-sc",
+        base_model=NEMOTRON_120B_BASE_MODEL,
+        base_revision=NEMOTRON_120B_BASE_REVISION,
+        exl3_model=NEMOTRON_120B_EXL3_MODEL,
+        is_moe=True,
+        text_only=True,
+        assistant_template="<|im_start|>assistant\n",
+        pad_token="<unk>",
+        eos_token=None,
+        lora_r=8,
+        lora_alpha=16,
+        extra_sft_config={"text_only_model": True, "moe_balancing": "none"},
+        arms=(
+            *(
+                SweepArm(
+                    name=f"exl3-{rev}",
+                    family="exl3",
+                    bpw=float(rev.removeprefix("sc_").removesuffix("bpw")),
+                    model_name_or_path=NEMOTRON_120B_EXL3_MODEL,
+                    model_revision=rev,
+                    extra_config={"use_grouped_gemm": False, "lora_target_modules": NEMOTRON_LINEAR_TARGETS},
+                )
+                for rev in ("sc_1.70bpw", "sc_2.23bpw", "sc_2.70bpw", "sc_3.23bpw", "sc_3.70bpw", "sc_4.23bpw")
+            ),
+            SweepArm(
+                name="bnb-4bit-nf4",
+                family="bnb4",
+                bpw=4.50,
+                model_name_or_path=NEMOTRON_120B_BASE_MODEL,
+                model_revision=NEMOTRON_120B_BASE_REVISION,
+                prefers_high_free_vram=True,
+                extra_config={
+                    "load_in_4bit": True,
+                    "use_bnb_nested_quant": True,
+                    "bnb_4bit_quant_type": "nf4",
+                    "use_grouped_gemm": False,
+                    "lora_target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj", "out_proj"],
+                    "lora_target_parameters": ["experts.up_proj", "experts.down_proj"],
+                },
+            ),
+            SweepArm(
+                name="bnb-8bit",
+                family="bnb8",
+                bpw=8.50,
+                model_name_or_path=NEMOTRON_120B_BASE_MODEL,
+                model_revision=NEMOTRON_120B_BASE_REVISION,
+                prefers_high_free_vram=True,
+                extra_config={
+                    "load_in_8bit": True,
+                    "use_grouped_gemm": False,
+                    "lora_target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj", "out_proj"],
+                    "lora_target_parameters": ["experts.up_proj", "experts.down_proj"],
+                },
+            ),
+            SweepArm(
+                name="bf16-lora",
+                family="bf16",
+                bpw=16.00,
+                model_name_or_path=NEMOTRON_120B_BASE_MODEL,
+                model_revision=NEMOTRON_120B_BASE_REVISION,
+                prefers_high_free_vram=True,
+                extra_config={
+                    "use_grouped_gemm": True,
+                    "lora_target_modules": NEMOTRON_LINEAR_TARGETS,
+                },
             ),
         ),
     ),
@@ -824,10 +985,12 @@ def checkpoint_weight_gib(repo_id: str, revision: str) -> float:
     return sum(p.stat().st_size for p in Path(local).glob("*.safetensors")) / 2**30
 
 
-def _load_model_for_eval(model_id: str, *, revision: str | None = None, **load_kwargs: Any) -> torch.nn.Module:
+def _load_model_for_eval(
+    model_id: str, *, revision: str | None = None, text_only: bool = False, **load_kwargs: Any
+) -> torch.nn.Module:
     hf_config = AutoConfig.from_pretrained(model_id, revision=revision)
-    model_cls = resolve_auto_model_class(hf_config)
-    return model_cls.from_pretrained(model_id, revision=revision, **load_kwargs)
+    apply_family_patches(hf_config, "sdpa")
+    return auto_load_model(model_id, revision=revision, text_only=text_only, **load_kwargs)
 
 
 def evaluate_all_arms(
@@ -842,7 +1005,11 @@ def evaluate_all_arms(
     if "bf16_base_step0" not in results:
         print("[eval] Scoring untrained dense BF16 base model...", flush=True)
         bf16_base = _load_model_for_eval(
-            preset.base_model, revision=preset.base_revision, dtype=torch.bfloat16, device_map={"": device}
+            preset.base_model,
+            revision=preset.base_revision,
+            text_only=preset.text_only,
+            dtype=torch.bfloat16,
+            device_map={"": device},
         )
         results["bf16_base_step0"] = score_model_nll(bf16_base, batches, device)
         del bf16_base
@@ -872,6 +1039,7 @@ def evaluate_all_arms(
             q_base = _load_model_for_eval(
                 arm.model_name_or_path,
                 revision=arm.model_revision,
+                text_only=preset.text_only,
                 dtype=torch.bfloat16,
                 device_map={"": device},
             )
@@ -898,6 +1066,7 @@ def evaluate_all_arms(
             q_base = _load_model_for_eval(
                 preset.base_model,
                 revision=preset.base_revision,
+                text_only=preset.text_only,
                 quantization_config=q_cfg,
                 dtype=torch.bfloat16,
                 device_map={"": device},
@@ -930,7 +1099,9 @@ def evaluate_all_arms(
                 base_revision=preset.base_revision,
                 verbose=False,
             )
-            bf16_merged = _load_model_for_eval(str(temp_merged), dtype=torch.bfloat16, device_map={"": device})
+            bf16_merged = _load_model_for_eval(
+                str(temp_merged), text_only=preset.text_only, dtype=torch.bfloat16, device_map={"": device}
+            )
             scored_merged = score_model_nll(bf16_merged, batches, device)
             arm_eval["bf16_merged_stepN"] = scored_merged
             if arm.family == "bf16":
@@ -941,7 +1112,11 @@ def evaluate_all_arms(
             verified_dense_stream_merge = True
         else:
             bf16_base = _load_model_for_eval(
-                preset.base_model, revision=preset.base_revision, dtype=torch.bfloat16, device_map={"": device}
+                preset.base_model,
+                revision=preset.base_revision,
+                text_only=preset.text_only,
+                dtype=torch.bfloat16,
+                device_map={"": device},
             )
             bf16_peft = PeftModel.from_pretrained(bf16_base, str(adapter_dir))
             scored_merged = score_model_nll(bf16_peft, batches, device)
