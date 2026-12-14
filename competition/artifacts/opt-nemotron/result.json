@@ -1,0 +1,84 @@
+{
+  "preset": "opt-nemotron",
+  "track": "opt-nemotron",
+  "baseline_mode": "bf16",
+  "base_model": "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
+  "exl3_model": "turboderp/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-exl3@sc_3.23bpw",
+  "base_commit": "f46dfdbb0bd1217101ed308fd449485d0602d01e",
+  "head_commit": "5bfcad030b06e0f79892aa20388c6d5f1701d263",
+  "repeats": 3,
+  "steps": 15,
+  "seed": 42,
+  "points": [
+    {
+      "label": "seq 1024, batch 1",
+      "key": "1024x1",
+      "base_outcomes": [
+        "fits",
+        "fits",
+        "fits"
+      ],
+      "head_outcomes": [
+        "fits",
+        "fits",
+        "fits"
+      ],
+      "baseline_peak_alloc_gib": 234.716,
+      "value_peak_alloc_gib": 61.77,
+      "baseline_peak_res_gib": 235.264,
+      "value_peak_res_gib": 62.305,
+      "baseline_tok_s": 1810.613,
+      "value_tok_s": 797.032,
+      "baseline_ttfs_s": 54.741,
+      "value_ttfs_s": 85.388
+    },
+    {
+      "label": "seq 2048, batch 1",
+      "key": "2048x1",
+      "base_outcomes": [
+        "fits",
+        "fits",
+        "fits"
+      ],
+      "head_outcomes": [
+        "fits",
+        "fits",
+        "fits"
+      ],
+      "baseline_peak_alloc_gib": 235.49,
+      "value_peak_alloc_gib": 62.368,
+      "baseline_peak_res_gib": 236.029,
+      "value_peak_res_gib": 64.262,
+      "baseline_tok_s": 2403.53,
+      "value_tok_s": 1163.392,
+      "baseline_ttfs_s": 47.879,
+      "value_ttfs_s": 77.024
+    },
+    {
+      "label": "seq 4096, batch 1",
+      "key": "4096x1",
+      "base_outcomes": [
+        "fits",
+        "fits",
+        "fits"
+      ],
+      "head_outcomes": [
+        "fits",
+        "fits",
+        "fits"
+      ],
+      "baseline_peak_alloc_gib": 237.567,
+      "value_peak_alloc_gib": 64.033,
+      "baseline_peak_res_gib": 238.312,
+      "value_peak_res_gib": 65.004,
+      "baseline_tok_s": 2889.677,
+      "value_tok_s": 1535.897,
+      "baseline_ttfs_s": 49.52,
+      "value_ttfs_s": 81.074
+    }
+  ],
+  "modal_gpu_label": "B300",
+  "nvidia_smi": "NVIDIA B300 SXM6 AC, 275040 MiB, 620.70.10",
+  "remote_out": "/mnt/halo/results/b300/opt-nemotron-auto-20261213-011738",
+  "wall_minutes": 28.39
+}
