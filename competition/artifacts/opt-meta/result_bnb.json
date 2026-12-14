@@ -1,0 +1,106 @@
+{
+  "preset": "opt-meta",
+  "track": "opt-meta",
+  "baseline_mode": "bnb",
+  "base_model": "meta-models/Muse-Glimmer-30B",
+  "exl3_model": "turboderp/Muse-Glimmer-30B-exl3@SC_3.00bpw_H4",
+  "base_commit": "f46dfdbb0bd1217101ed308fd449485d0602d01e",
+  "head_commit": "ead997fed81d3c6ae653e96fbf0fff0afab8fa68",
+  "repeats": 3,
+  "steps": 15,
+  "seed": 42,
+  "points": [
+    {
+      "label": "seq 1024, batch 1",
+      "key": "1024x1",
+      "base_outcomes": [
+        "fits",
+        "fits",
+        "fits"
+      ],
+      "head_outcomes": [
+        "fits",
+        "fits",
+        "fits"
+      ],
+      "baseline_peak_alloc_gib": 23.573,
+      "value_peak_alloc_gib": 23.562,
+      "baseline_peak_res_gib": 24.525,
+      "value_peak_res_gib": 24.469,
+      "baseline_tok_s": 1509.72,
+      "value_tok_s": 1351.706,
+      "baseline_ttfs_s": 48.384,
+      "value_ttfs_s": 43.714
+    },
+    {
+      "label": "seq 2048, batch 1",
+      "key": "2048x1",
+      "base_outcomes": [
+        "fits",
+        "fits",
+        "fits"
+      ],
+      "head_outcomes": [
+        "fits",
+        "fits",
+        "fits"
+      ],
+      "baseline_peak_alloc_gib": 26.933,
+      "value_peak_alloc_gib": 26.923,
+      "baseline_peak_res_gib": 28.389,
+      "value_peak_res_gib": 28.369,
+      "baseline_tok_s": 2588.325,
+      "value_tok_s": 2325.921,
+      "baseline_ttfs_s": 49.45,
+      "value_ttfs_s": 42.822
+    },
+    {
+      "label": "seq 4096, batch 1",
+      "key": "4096x1",
+      "base_outcomes": [
+        "fits",
+        "fits",
+        "fits"
+      ],
+      "head_outcomes": [
+        "fits",
+        "fits",
+        "fits"
+      ],
+      "baseline_peak_alloc_gib": 33.755,
+      "value_peak_alloc_gib": 33.745,
+      "baseline_peak_res_gib": 36.133,
+      "value_peak_res_gib": 36.133,
+      "baseline_tok_s": 3098.243,
+      "value_tok_s": 2711.978,
+      "baseline_ttfs_s": 52.116,
+      "value_ttfs_s": 44.656
+    },
+    {
+      "label": "seq 4096, batch 4",
+      "key": "4096x4",
+      "base_outcomes": [
+        "fits",
+        "fits",
+        "fits"
+      ],
+      "head_outcomes": [
+        "fits",
+        "fits",
+        "fits"
+      ],
+      "baseline_peak_alloc_gib": 74.826,
+      "value_peak_alloc_gib": 74.815,
+      "baseline_peak_res_gib": 82.832,
+      "value_peak_res_gib": 82.402,
+      "baseline_tok_s": 3672.063,
+      "value_tok_s": 3191.995,
+      "baseline_ttfs_s": 58.15,
+      "value_ttfs_s": 48.455
+    }
+  ],
+  "modal_gpu_label": "B200",
+  "nvidia_smi": "NVIDIA B200, 183359 MiB, 620.70.06",
+  "remote_out": "/mnt/halo/results/b200/opt-meta-auto-20261213-003737",
+  "wall_minutes": 34.88
+}
